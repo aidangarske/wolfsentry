@@ -2458,6 +2458,20 @@ WOLFSENTRY_API wolfsentry_errcode_t wolfsentry_route_delete_by_id(
     WOLFSENTRY_ERROR_UNLOCK_AND_RERETURN(ret);
 }
 
+/* traffic can make an action fail on every packet, so warn only on the 1st, 2nd, 4th, ... failure. */
+static void wolfsentry_route_warn_action_failure(wolfsentry_errcode_t action_ret)
+{
+    static wolfsentry_hitcount_t n_action_failures = 0;
+    wolfsentry_hitcount_t n;
+
+    if (action_ret >= 0)
+        WOLFSENTRY_RETURN_VOID;
+    n = WOLFSENTRY_ATOMIC_INCREMENT(n_action_failures, 1);
+    if ((n & (n - 1)) == 0)
+        WOLFSENTRY_WARN("action dispatch failed (failure %lu): " WOLFSENTRY_ERROR_FMT "\n", (unsigned long)n, WOLFSENTRY_ERROR_FMT_ARGS(action_ret));
+    WOLFSENTRY_RETURN_VOID;
+}
+
 static wolfsentry_errcode_t wolfsentry_route_stale_purge_1(
     WOLFSENTRY_CONTEXT_ARGS_IN,
     struct wolfsentry_route_table *table,
@@ -2568,9 +2582,7 @@ static wolfsentry_errcode_t wolfsentry_route_event_dispatch_0(
                                        route_table,
                                        rule_route,
                                        action_results);
-#ifdef WOLFSENTRY_DEBUG_ACTIONS
-        WOLFSENTRY_WARN_ON_FAILURE(action_ret);
-#endif
+        wolfsentry_route_warn_action_failure(action_ret);
         if (action_ret < 0)
             *action_results |= WOLFSENTRY_ACTION_RES_ERROR;
         WOLFSENTRY_CLEAR_BITS(*action_results, WOLFSENTRY_ACTION_RES_STOP);
@@ -2608,9 +2620,7 @@ static wolfsentry_errcode_t wolfsentry_route_event_dispatch_0(
                                        route_table,
                                        rule_route,
                                        action_results);
-#ifdef WOLFSENTRY_DEBUG_ACTIONS
-        WOLFSENTRY_WARN_ON_FAILURE(action_ret);
-#endif
+        wolfsentry_route_warn_action_failure(action_ret);
         if (action_ret < 0)
             *action_results |= WOLFSENTRY_ACTION_RES_ERROR;
         WOLFSENTRY_CLEAR_BITS(*action_results, WOLFSENTRY_ACTION_RES_STOP);
@@ -2785,9 +2795,7 @@ static wolfsentry_errcode_t wolfsentry_route_event_dispatch_0(
                                        route_table,
                                        rule_route,
                                        action_results);
-#ifdef WOLFSENTRY_DEBUG_ACTIONS
-        WOLFSENTRY_WARN_ON_FAILURE(action_ret);
-#endif
+        wolfsentry_route_warn_action_failure(action_ret);
         if (action_ret < 0)
             *action_results |= WOLFSENTRY_ACTION_RES_ERROR;
         /* no need to refresh current_rule_route_flags */
@@ -2805,9 +2813,7 @@ static wolfsentry_errcode_t wolfsentry_route_event_dispatch_0(
                                        route_table,
                                        rule_route,
                                        action_results);
-#ifdef WOLFSENTRY_DEBUG_ACTIONS
-        WOLFSENTRY_WARN_ON_FAILURE(action_ret);
-#endif
+        wolfsentry_route_warn_action_failure(action_ret);
         if (action_ret < 0)
             *action_results |= WOLFSENTRY_ACTION_RES_ERROR;
         /* no need to refresh current_rule_route_flags */

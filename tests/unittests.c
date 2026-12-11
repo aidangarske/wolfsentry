@@ -6448,6 +6448,52 @@ static int test_dispatch_handler_deletes_own_event(void) {
     WOLFSENTRY_RETURN_OK;
 }
 
+#if (defined(_POSIX_C_SOURCE) || defined(__MACH__)) && !defined(FREERTOS)
+/* the dup2() results are fd 2 itself; kept here so -fanalyzer does not count them as leaked. */
+static int quiet_stderr_fd = -1;
+
+/* sends stderr to to_fd, or hides it when to_fd is negative, until quiet_stderr_end(). */
+static int quiet_stderr_begin_to(int to_fd) {
+    int saved_fd, null_fd = -1;
+
+    if (fflush(stderr) != 0)
+        return -1;
+    saved_fd = dup(STDERR_FILENO);
+    if (saved_fd < 0)
+        return -1;
+    if (to_fd < 0) {
+        null_fd = open("/dev/null", O_WRONLY);
+        if (null_fd < 0) {
+            (void)close(saved_fd);
+            return -1;
+        }
+        to_fd = null_fd;
+    }
+    quiet_stderr_fd = dup2(to_fd, STDERR_FILENO);
+    if (null_fd >= 0)
+        (void)close(null_fd);
+    if (quiet_stderr_fd < 0) {
+        (void)close(saved_fd);
+        return -1;
+    }
+    return saved_fd;
+}
+
+#define quiet_stderr_begin() quiet_stderr_begin_to(-1)
+#define HAVE_QUIET_STDERR
+
+static void quiet_stderr_end(int saved_fd) {
+    if (saved_fd < 0)
+        return;
+    if (fflush(stderr) != 0) {}
+    quiet_stderr_fd = dup2(saved_fd, STDERR_FILENO);
+    (void)close(saved_fd);
+}
+#else
+#define quiet_stderr_begin() (-1)
+#define quiet_stderr_end(saved_fd) (void)(saved_fd)
+#endif
+
 static int test_dispatch_handler_error(void) {
     struct wolfsentry_context *wolfsentry;
     wolfsentry_ent_id_t id;
@@ -6456,6 +6502,14 @@ static int test_dispatch_handler_error(void) {
     wolfsentry_ent_id_t route_id;
     int err_calls = 0;
     int after_calls = 0;
+    int saved_stderr;
+    wolfsentry_errcode_t ret;
+#ifdef HAVE_QUIET_STDERR
+    FILE *capture;
+    char line[512];
+    int n_dispatches;
+    int n_warnings = 0;
+#endif
     struct {
         struct wolfsentry_sockaddr sa;
         byte addr_buf[4];
@@ -6495,15 +6549,46 @@ static int test_dispatch_handler_error(void) {
             flags, "ev-err", WOLFSENTRY_LENGTH_NULL_TERMINATED, &id, &action_results));
 
     WOLFSENTRY_CLEAR_ALL_BITS(action_results);
-    WOLFSENTRY_EXIT_ON_FAILURE(
-        wolfsentry_route_event_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, &remote.sa, &local.sa, flags,
-            NULL, 0, NULL, &route_id, &inexact_matches, &action_results));
+    saved_stderr = quiet_stderr_begin();
+    ret = wolfsentry_route_event_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, &remote.sa, &local.sa, flags,
+            NULL, 0, NULL, &route_id, &inexact_matches, &action_results);
+    quiet_stderr_end(saved_stderr);
+    WOLFSENTRY_EXIT_ON_FAILURE(ret);
 
     /* the first handler returned an error, taking the loop's error-cleanup
      * exit, so the following action did not run.
      */
     WOLFSENTRY_EXIT_ON_FALSE(err_calls == 1);
     WOLFSENTRY_EXIT_ON_FALSE(after_calls == 0);
+
+#ifdef HAVE_QUIET_STDERR
+    /* failures warn only at powers of two, so 1024 more warn between 1 and 11 times. */
+    capture = tmpfile();
+    WOLFSENTRY_EXIT_ON_TRUE(capture == NULL);
+    saved_stderr = quiet_stderr_begin_to(fileno(capture));
+    WOLFSENTRY_EXIT_ON_TRUE(saved_stderr < 0);
+    for (n_dispatches = 0; n_dispatches < 1024; ++n_dispatches) {
+        WOLFSENTRY_CLEAR_ALL_BITS(action_results);
+        ret = wolfsentry_route_event_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, &remote.sa, &local.sa, flags,
+                NULL, 0, NULL, &route_id, &inexact_matches, &action_results);
+        if (ret < 0)
+            break;
+    }
+    quiet_stderr_end(saved_stderr);
+    WOLFSENTRY_EXIT_ON_FAILURE(ret);
+    WOLFSENTRY_EXIT_ON_FALSE(err_calls == 1025);
+    rewind(capture);
+    while (fgets(line, (int)sizeof line, capture) != NULL) {
+        if (strstr(line, "action dispatch failed") != NULL)
+            ++n_warnings;
+    }
+    (void)fclose(capture);
+#if defined(WOLFSENTRY_NO_STDIO_STREAMS) || defined(WOLFSENTRY_NO_DIAG_MSGS)
+    WOLFSENTRY_EXIT_ON_FALSE(n_warnings == 0);
+#else
+    WOLFSENTRY_EXIT_ON_FALSE((n_warnings > 0) && (n_warnings <= 11));
+#endif
+#endif
 
     /* the error exit still released the dispatch guard, so the list is mutable. */
     WOLFSENTRY_EXIT_ON_FAILURE(
