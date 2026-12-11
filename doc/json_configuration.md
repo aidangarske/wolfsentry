@@ -220,7 +220,7 @@ allowed values are as in the ABNF formal syntax later in this document.
 
 * <b>`max-purgeable-routes`</b> -- Global limit on the number of ephemeral routes to allow in the route table, beyond which the least recently matched ephemeral route is forced out early.  Not allowed in <b>`config`</b> clauses of events.
 
-* <b>`max-purgeable-idle-time`</b> -- Global absolute maximum idle time for ephemeral routes, controlling purges of stale (expired) ephemeral routes with nonzero `wolfsentry_route_metadata_exports.connection_count`.  Default is no limit.  Not allowed in <b>`config`</b> clauses of events.
+* <b>`max-purgeable-idle-time`</b> -- Global absolute maximum idle time for ephemeral routes, controlling purges of stale (expired) ephemeral routes with nonzero `wolfsentry_route_metadata_exports.connection_count`.  Open connections protect an expired route from purge only while its event config sets a nonzero <b>`max-connection-count`</b>; routes with no connection limit are purged when they expire.  Default is no limit.  Not allowed in <b>`config`</b> clauses of events.
 
 * <b>`route-idle-time-for-purge`</b> -- The time after the most recent dispatch match for a route to be garbage-collected.  Useful primarily in <b>`config`</b> clauses of events (see <b>`events`</b> below).  Three forms are accepted:
   * a positive duration -- routes inserted with this config are purged after that idle time.

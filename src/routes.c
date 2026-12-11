@@ -1228,7 +1228,8 @@ static wolfsentry_errcode_t wolfsentry_route_insert_1(
     struct wolfsentry_route **route_already_there_ret,
     struct wolfsentry_event *trigger_event,
     wolfsentry_action_res_t *action_results,
-    wolfsentry_time_t default_idle)
+    wolfsentry_time_t default_idle,
+    int reinstate_draining_p)
 {
     wolfsentry_errcode_t ret;
     wolfsentry_time_t idle;
@@ -1296,13 +1297,15 @@ static wolfsentry_errcode_t wolfsentry_route_insert_1(
                 if (route_already_there_ret)
                     *route_already_there_ret = route_already_there;
                 if (WOLFSENTRY_ATOMIC_LOAD(route_already_there->flags) & WOLFSENTRY_ROUTE_FLAG_PENDING_DELETE) {
-                    wolfsentry_route_flags_t flags_before, flags_after;
-                    wolfsentry_route_update_flags_1(route_already_there, WOLFSENTRY_ROUTE_FLAG_NONE, WOLFSENTRY_ROUTE_FLAG_PENDING_DELETE, &flags_before, &flags_after);
-                    if (route_already_there->meta.purge_after)
-                        wolfsentry_list_ent_delete(&route_table->purge_list, &route_already_there->purge_links);
-                    route_already_there->meta.purge_after = route_to_insert->meta.purge_after;
-                    if (route_already_there->meta.purge_after)
-                        wolfsentry_route_purge_list_insert(route_table, route_already_there);
+                    if (reinstate_draining_p || (WOLFSENTRY_ATOMIC_LOAD(route_already_there->meta.connection_count) == 0)) {
+                        wolfsentry_route_flags_t flags_before, flags_after;
+                        wolfsentry_route_update_flags_1(route_already_there, WOLFSENTRY_ROUTE_FLAG_NONE, WOLFSENTRY_ROUTE_FLAG_PENDING_DELETE, &flags_before, &flags_after);
+                        if (route_already_there->meta.purge_after)
+                            wolfsentry_list_ent_delete(&route_table->purge_list, &route_already_there->purge_links);
+                        route_already_there->meta.purge_after = route_to_insert->meta.purge_after;
+                        if (route_already_there->meta.purge_after)
+                            wolfsentry_route_purge_list_insert(route_table, route_already_there);
+                    }
                     ret = WOLFSENTRY_SUCCESS_ENCODE(ALREADY_OK);
                 } else
                     ret = WOLFSENTRY_ERROR_ENCODE(ITEM_ALREADY_PRESENT);
@@ -1405,7 +1408,7 @@ static wolfsentry_errcode_t wolfsentry_route_insert_2(
     if ((ret = wolfsentry_route_new(WOLFSENTRY_CONTEXT_ARGS_OUT, parent_event, remote, local, flags, &new)) < 0)
         WOLFSENTRY_ERROR_RERETURN(ret);
 
-    ret = wolfsentry_route_insert_1(WOLFSENTRY_CONTEXT_ARGS_OUT, caller_arg, NULL /* target_route */, route_table, new, &route_already_there, parent_event, action_results, 0 /* default_idle */);
+    ret = wolfsentry_route_insert_1(WOLFSENTRY_CONTEXT_ARGS_OUT, caller_arg, NULL /* target_route */, route_table, new, &route_already_there, parent_event, action_results, 0 /* default_idle */, 1 /* reinstate_draining_p */);
 
     if (id) {
         if (route_already_there)
@@ -1448,7 +1451,8 @@ static wolfsentry_errcode_t wolfsentry_route_insert_by_exports_2(
     wolfsentry_ent_id_t *id,
     struct wolfsentry_route **route,
     wolfsentry_action_res_t *action_results,
-    wolfsentry_time_t default_idle)
+    wolfsentry_time_t default_idle,
+    int reinstate_draining_p)
 {
     struct wolfsentry_route *new;
     struct wolfsentry_route *route_already_there = NULL;
@@ -1457,7 +1461,7 @@ static wolfsentry_errcode_t wolfsentry_route_insert_by_exports_2(
     if ((ret = wolfsentry_route_new_by_exports(WOLFSENTRY_CONTEXT_ARGS_OUT, parent_event, route_exports, &new)) < 0)
         WOLFSENTRY_ERROR_RERETURN(ret);
 
-    ret = wolfsentry_route_insert_1(WOLFSENTRY_CONTEXT_ARGS_OUT, caller_arg, NULL /* target_route */, route_table, new, &route_already_there, parent_event, action_results, default_idle);
+    ret = wolfsentry_route_insert_1(WOLFSENTRY_CONTEXT_ARGS_OUT, caller_arg, NULL /* target_route */, route_table, new, &route_already_there, parent_event, action_results, default_idle, reinstate_draining_p);
 
     if (id) {
         if (route_already_there)
@@ -1528,6 +1532,7 @@ static wolfsentry_errcode_t wolfsentry_route_insert_by_exports_into_table_1(
     void *caller_arg, /* passed to action callback(s) as the caller_arg. */
     const struct wolfsentry_route_exports *route_exports,
     wolfsentry_time_t default_idle,
+    int reinstate_draining_p,
     wolfsentry_ent_id_t *id,
     wolfsentry_action_res_t *action_results)
 {
@@ -1544,7 +1549,7 @@ static wolfsentry_errcode_t wolfsentry_route_insert_by_exports_into_table_1(
             WOLFSENTRY_ERROR_UNLOCK_AND_RERETURN(ret);
     }
     WOLFSENTRY_CLEAR_ALL_BITS(*action_results);
-    ret = wolfsentry_route_insert_by_exports_2(WOLFSENTRY_CONTEXT_ARGS_OUT, caller_arg, route_table ? route_table : wolfsentry->routes, route_exports, event, id, NULL /* route */, action_results, default_idle);
+    ret = wolfsentry_route_insert_by_exports_2(WOLFSENTRY_CONTEXT_ARGS_OUT, caller_arg, route_table ? route_table : wolfsentry->routes, route_exports, event, id, NULL /* route */, action_results, default_idle, reinstate_draining_p);
     if (event != NULL)
         WOLFSENTRY_WARN_ON_FAILURE(wolfsentry_event_drop_reference(WOLFSENTRY_CONTEXT_ARGS_OUT, event, NULL /* action_results */));
     WOLFSENTRY_ERROR_UNLOCK_AND_RERETURN(ret);
@@ -1560,7 +1565,7 @@ WOLFSENTRY_API wolfsentry_errcode_t wolfsentry_route_insert_by_exports_into_tabl
 {
     WOLFSENTRY_ERROR_RERETURN(
         wolfsentry_route_insert_by_exports_into_table_1(
-            WOLFSENTRY_CONTEXT_ARGS_OUT, route_table, caller_arg, route_exports, 0 /* default_idle */, id, action_results));
+            WOLFSENTRY_CONTEXT_ARGS_OUT, route_table, caller_arg, route_exports, 0 /* default_idle */, 1 /* reinstate_draining_p */, id, action_results));
 }
 
 WOLFSENTRY_LOCAL wolfsentry_errcode_t wolfsentry_route_insert_by_exports_with_default_idle(
@@ -1574,7 +1579,7 @@ WOLFSENTRY_LOCAL wolfsentry_errcode_t wolfsentry_route_insert_by_exports_with_de
 {
     WOLFSENTRY_ERROR_RERETURN(
         wolfsentry_route_insert_by_exports_into_table_1(
-            WOLFSENTRY_CONTEXT_ARGS_OUT, route_table, caller_arg, route_exports, default_idle, id, action_results));
+            WOLFSENTRY_CONTEXT_ARGS_OUT, route_table, caller_arg, route_exports, default_idle, 0 /* reinstate_draining_p */, id, action_results));
 }
 
 WOLFSENTRY_API wolfsentry_errcode_t wolfsentry_route_insert(
@@ -1675,6 +1680,71 @@ WOLFSENTRY_API wolfsentry_errcode_t wolfsentry_route_insert_and_check_out(
             action_results));
 }
 
+static struct wolfsentry_eventconfig_internal *wolfsentry_route_effective_config(
+    struct wolfsentry_context *wolfsentry,
+    const struct wolfsentry_route_table *route_table,
+    const struct wolfsentry_route *route)
+{
+    const struct wolfsentry_event *parent_event = route->parent_event ? route->parent_event : route_table->default_event;
+    return (parent_event && parent_event->config) ? parent_event->config : &wolfsentry->config;
+}
+
+static int wolfsentry_route_connection_limit_in_force(
+    struct wolfsentry_context *wolfsentry,
+    const struct wolfsentry_route_table *route_table,
+    const struct wolfsentry_route *route)
+{
+    return wolfsentry_route_effective_config(wolfsentry, route_table, route)->config.max_connection_count > 0;
+}
+
+#define WOLFSENTRY_ROUTE_CONNECT_LIKE_RESULTS (WOLFSENTRY_ACTION_RES_CONNECT | \
+                                               WOLFSENTRY_ACTION_RES_CONNECTING_OUT | \
+                                               WOLFSENTRY_ACTION_RES_BINDING | \
+                                               WOLFSENTRY_ACTION_RES_LISTENING)
+
+/* a draining route admits no new connection, and matches nothing once its last one closes.
+ * it still takes a DISCONNECT reported with a new connection, and refuses only the latter. */
+static int wolfsentry_route_draining_excludes(
+    const struct wolfsentry_route *route,
+    const wolfsentry_action_res_t *action_results)
+{
+    if (! WOLFSENTRY_MASKIN_BITS(route->flags, WOLFSENTRY_ROUTE_FLAG_PENDING_DELETE))
+        return 0;
+    if (WOLFSENTRY_ATOMIC_LOAD(route->meta.connection_count) == 0)
+        return 1;
+    return (action_results != NULL) &&
+        WOLFSENTRY_MASKIN_BITS(*action_results, WOLFSENTRY_ROUTE_CONNECT_LIKE_RESULTS) &&
+        (! WOLFSENTRY_MASKIN_BITS(*action_results, WOLFSENTRY_ACTION_RES_DISCONNECT));
+}
+
+/* returns 1 if counted, 0 if a saturated count with no limit was left alone,
+ * and -1 if refused under the limit, with _RES_REJECT set.
+ */
+static int wolfsentry_route_count_connection(
+    struct wolfsentry_route *route,
+    const struct wolfsentry_eventconfig_internal *config,
+    wolfsentry_action_res_t *action_results)
+{
+    uint16_t new_connection_count;
+
+    if ((config->config.max_connection_count > 0) &&
+        (WOLFSENTRY_ATOMIC_LOAD(route->meta.connection_count) >= config->config.max_connection_count))
+    {
+        *action_results |= WOLFSENTRY_ACTION_RES_REJECT;
+        return -1;
+    }
+    WOLFSENTRY_ATOMIC_INCREMENT_UNSIGNED_SAFELY_BY_ONE(route->meta.connection_count, new_connection_count);
+    if (config->config.max_connection_count == 0)
+        return (new_connection_count != 0);
+    if ((new_connection_count == 0) || (new_connection_count > config->config.max_connection_count)) {
+        if (new_connection_count != 0)
+            WOLFSENTRY_ATOMIC_DECREMENT_BY_ONE(route->meta.connection_count);
+        *action_results |= WOLFSENTRY_ACTION_RES_REJECT;
+        return -1;
+    }
+    return 1;
+}
+
 static void wolfsentry_route_increment_hitcount(
     WOLFSENTRY_CONTEXT_ARGS_IN,
     struct wolfsentry_route *route,
@@ -1706,7 +1776,8 @@ static wolfsentry_errcode_t wolfsentry_route_lookup_0(
     int exact_p,
     wolfsentry_route_flags_t *inexact_matches,
     struct wolfsentry_route **found_route,
-    wolfsentry_action_res_t *action_results)
+    wolfsentry_action_res_t *action_results,
+    int count_hit_p)
 {
     struct wolfsentry_cursor cursor;
     int cursor_position;
@@ -1819,6 +1890,7 @@ static wolfsentry_errcode_t wolfsentry_route_lookup_0(
             WOLFSENTRY_CHECK_BITS(*action_results, WOLFSENTRY_ACTION_RES_EXCLUDE_REJECT_ROUTES) &&
             WOLFSENTRY_MASKIN_BITS(((struct wolfsentry_route *)cursor.point)->flags, WOLFSENTRY_ROUTE_FLAG_PENALTYBOXED);
         if ((! excluded_reject_route) &&
+            (! wolfsentry_route_draining_excludes((struct wolfsentry_route *)cursor.point, action_results)) &&
             ((action_results == NULL) || (parent_event == NULL) || (parent_event->config == NULL) ||
              (((*action_results & parent_event->config->config.action_res_filter_bits_set) == parent_event->config->config.action_res_filter_bits_set) &&
               ((~(*action_results) & parent_event->config->config.action_res_filter_bits_unset) == parent_event->config->config.action_res_filter_bits_unset))))
@@ -1931,6 +2003,8 @@ static wolfsentry_errcode_t wolfsentry_route_lookup_0(
         {
             continue;
         }
+        if (wolfsentry_route_draining_excludes(i, action_results))
+            continue;
 
         cursor_position = wolfsentry_route_key_cmp_1(i, target_route, 1 /* match_wildcards_p */, inexact_matches);
 
@@ -1999,7 +2073,7 @@ static wolfsentry_errcode_t wolfsentry_route_lookup_0(
     if (action_results && WOLFSENTRY_CHECK_BITS(*action_results, WOLFSENTRY_ACTION_RES_EXCLUDE_REJECT_ROUTES))
         WOLFSENTRY_CLEAR_BITS(*action_results, WOLFSENTRY_ACTION_RES_EXCLUDE_REJECT_ROUTES);
 
-    if ((*found_route != NULL) && WOLFSENTRY_IS_SUCCESS(ret) && (action_results != NULL))
+    if (count_hit_p && (*found_route != NULL) && WOLFSENTRY_IS_SUCCESS(ret) && (action_results != NULL))
         wolfsentry_route_increment_hitcount(WOLFSENTRY_CONTEXT_ARGS_OUT, *found_route, action_results);
 
 #ifdef DEBUG_ROUTE_LOOKUP
@@ -2057,7 +2131,7 @@ static wolfsentry_errcode_t wolfsentry_route_lookup_1(
     /* fix any nonzero wildcard fields, to avoid spurious mismatches. */
     clamp_wildcard_fields_to_zero(LOOKUP_TARGET);
 
-    ret = wolfsentry_route_lookup_0(WOLFSENTRY_CONTEXT_ARGS_OUT, table, LOOKUP_TARGET, exact_p, inexact_matches, found_route, action_results);
+    ret = wolfsentry_route_lookup_0(WOLFSENTRY_CONTEXT_ARGS_OUT, table, LOOKUP_TARGET, exact_p, inexact_matches, found_route, action_results, 1 /* count_hit_p */);
     WOLFSENTRY_ERROR_RERETURN(ret);
 #undef LOOKUP_TARGET
 }
@@ -2236,12 +2310,14 @@ static wolfsentry_errcode_t wolfsentry_route_delete_0(
 
     WOLFSENTRY_HAVE_MUTEX_OR_RETURN();
 
-    /* if the route has a nonzero connection count, assume all connections are
-     * in TIME_WAIT, set a GC timeout on the route, and defer actual deletion.
-     * note that wolfsentry_route_stale_purge_1() calls
-     * wolfsentry_route_delete_0() directly, intentionally bypassing this logic.
+    /* a route under a connection limit with open connections drains instead:
+     * lookups stop admitting new connections to it, and it stops matching
+     * once the last one closes.  purges pass defer_p = 0 and delete at once.
      */
-    if (defer_p && (route->meta.connection_count > 0)) {
+    if (defer_p &&
+        (route->meta.connection_count > 0) &&
+        wolfsentry_route_connection_limit_in_force(wolfsentry, route_table, route))
+    {
         wolfsentry_time_t tcp_fin_timeout, new_purge_after;
         wolfsentry_route_flags_t flags_before, flags_after;
         wolfsentry_route_update_flags_1(route, WOLFSENTRY_ROUTE_FLAG_PENDING_DELETE, WOLFSENTRY_ROUTE_FLAG_NONE, &flags_before, &flags_after);
@@ -2480,6 +2556,115 @@ static wolfsentry_errcode_t wolfsentry_route_stale_purge_1(
     wolfsentry_time_t now,
     const struct wolfsentry_route *exclude_route);
 
+/* the last connection on a draining route closed: queue it for the next purge
+ * pass.  lookups already skip it, so policy does not wait on reclamation.
+ */
+static void wolfsentry_route_drained(
+    WOLFSENTRY_CONTEXT_ARGS_IN,
+    struct wolfsentry_route_table *route_table,
+    struct wolfsentry_route *route,
+    int now_valid_p,
+    wolfsentry_time_t now)
+{
+    int requeue_p = now_valid_p;
+
+    if (now_valid_p && ((route->meta.purge_after == 0) || (route->meta.purge_after <= now)))
+        WOLFSENTRY_RETURN_VOID;
+#ifdef WOLFSENTRY_THREADSAFE
+    if (requeue_p &&
+        WOLFSENTRY_IS_FAILURE(wolfsentry_lock_have_mutex(&wolfsentry->lock, thread, WOLFSENTRY_LOCK_FLAG_NONE)) &&
+        WOLFSENTRY_IS_FAILURE(wolfsentry_lock_shared2mutex(&wolfsentry->lock, thread, WOLFSENTRY_LOCK_FLAG_NONE)))
+    {
+        requeue_p = 0;
+    }
+#else
+    WOLFSENTRY_CONTEXT_ARGS_NOT_USED;
+#endif
+    if (! requeue_p) {
+        /* nothing will match the route again, so the next purge sweeps for it instead. */
+        (void)WOLFSENTRY_ATOMIC_INCREMENT(route_table->drains_unqueued, 1U);
+        WOLFSENTRY_RETURN_VOID;
+    }
+    wolfsentry_list_ent_delete(&route_table->purge_list, &route->purge_links);
+    /* a zero purge_after means never, so a clock reading of zero expires at -1. */
+    route->meta.purge_after = (now != 0) ? now : -1;
+    wolfsentry_route_purge_list_insert(route_table, route);
+    WOLFSENTRY_RETURN_VOID;
+}
+
+/* while dispatch runs actions, its synthetic target's purge_links, which no purge list
+ * uses, carry the route %track-peer-v1 tracks the peer on: prev points back at the
+ * links, and next at the held route's links, or back at the links if none was held.
+ */
+WOLFSENTRY_LOCAL_VOID wolfsentry_route_target_set_tracked_id(
+    WOLFSENTRY_CONTEXT_ARGS_IN,
+    const struct wolfsentry_route *target_route,
+    wolfsentry_ent_id_t id)
+{
+    struct wolfsentry_route *target = (struct wolfsentry_route *)target_route;
+    struct wolfsentry_route *route = NULL;
+    wolfsentry_errcode_t ret;
+
+    /* wildcards only widen the target as actions run, so the first route is the most specific. */
+    if ((target != NULL) &&
+        (! WOLFSENTRY_MASKIN_BITS(target->flags, WOLFSENTRY_ROUTE_FLAG_IN_TABLE)) &&
+        (target->purge_links.prev == &target->purge_links) &&
+        (target->purge_links.next == NULL))
+    {
+        ret = wolfsentry_table_ent_get_by_id(WOLFSENTRY_CONTEXT_ARGS_OUT, id, (struct wolfsentry_table_ent_header **)&route);
+        if (ret >= 0)
+            WOLFSENTRY_REFCOUNT_INCREMENT(route->header.refcount, ret);
+        target->purge_links.next = (ret >= 0) ? &route->purge_links : &target->purge_links;
+    }
+}
+
+/* applies a dispatch's DISCONNECT, then its CONNECT, to route, so one reported with a
+ * CONNECT frees its slot for it.  returns 1 if it counted the CONNECT, and sets
+ * *refused_p if the limit refused it.
+ */
+static int wolfsentry_route_account_connection(
+    WOLFSENTRY_CONTEXT_ARGS_IN,
+    struct wolfsentry_route_table *route_table,
+    struct wolfsentry_route *route,
+    const struct wolfsentry_eventconfig_internal *config,
+    wolfsentry_action_res_t *action_results,
+    int now_valid_p,
+    wolfsentry_time_t now,
+    int *refused_p)
+{
+    wolfsentry_route_flags_t flags = WOLFSENTRY_ATOMIC_LOAD(route->flags);
+    uint16_t new_connection_count;
+    int count_ret;
+    int counted = 0;
+
+    if (WOLFSENTRY_MASKIN_BITS(flags, WOLFSENTRY_ROUTE_FLAG_DONT_COUNT_CURRENT_CONNECTIONS))
+        return 0;
+    if (*action_results & WOLFSENTRY_ACTION_RES_DISCONNECT) {
+        /* decrement safely: an untimely route deletion can assign a
+         * decrement to a different route than the one incremented. */
+        WOLFSENTRY_ATOMIC_DECREMENT_UNSIGNED_SAFELY(route->meta.connection_count, 1, new_connection_count);
+        /* only an already-zero count under an enforced limit is
+         * anomalous; with no limit, unconnected routes legitimately see
+         * disconnects, so do not warn on them. */
+        if ((new_connection_count == MAX_UINT_OF(route->meta.connection_count)) &&
+            (config->config.max_connection_count > 0))
+            WOLFSENTRY_WARN("_RES_DISCONNECT for route #" WOLFSENTRY_ENT_ID_FMT ", whose connection_count is already zero.", route->header.id);
+        else if ((new_connection_count == 0) &&
+                 WOLFSENTRY_MASKIN_BITS(flags, WOLFSENTRY_ROUTE_FLAG_PENDING_DELETE))
+            wolfsentry_route_drained(WOLFSENTRY_CONTEXT_ARGS_OUT, route_table, route, now_valid_p, now);
+    }
+    /* count every connection so disconnects stay balanced when the
+     * limit changes; only the limit's consumers check for one. */
+    if ((*action_results & WOLFSENTRY_ACTION_RES_CONNECT) && (! *refused_p)) {
+        count_ret = wolfsentry_route_count_connection(route, config, action_results);
+        if (count_ret > 0)
+            counted = 1;
+        else if (count_ret < 0)
+            *refused_p = 1;
+    }
+    return counted;
+}
+
 static wolfsentry_errcode_t wolfsentry_route_event_dispatch_0(
     WOLFSENTRY_CONTEXT_ARGS_IN,
     struct wolfsentry_event *trigger_event,
@@ -2499,6 +2684,12 @@ static wolfsentry_errcode_t wolfsentry_route_event_dispatch_0(
     int penalty_triggered = 0;
     wolfsentry_hitcount_t derog_snap;
     wolfsentry_hitcount_t commend_snap;
+    int tracking_p = 0;
+    struct wolfsentry_route *counted_route = NULL;
+    struct wolfsentry_route *tracked_route = NULL;
+    int connection_refused = 0;
+    int tracked_vanished = 0;
+    int now_valid_p = 0;
 
     if (target_route == NULL)
         WOLFSENTRY_ERROR_RETURN(INVALID_ARG);
@@ -2514,9 +2705,13 @@ static wolfsentry_errcode_t wolfsentry_route_event_dispatch_0(
         WOLFSENTRY_ERROR_RETURN(INVALID_ARG);
 
     parent_event = rule_route->parent_event ? rule_route->parent_event : route_table->default_event;
-    config = (parent_event && parent_event->config) ? parent_event->config : &wolfsentry->config;
+    config = wolfsentry_route_effective_config(wolfsentry, route_table, rule_route);
 
     WOLFSENTRY_HAVE_A_LOCK_OR_RETURN();
+
+    /* dispatch by ID or by route pointer skips lookup, so apply its draining exclusion here. */
+    if (wolfsentry_route_draining_excludes(rule_route, action_results))
+        WOLFSENTRY_ERROR_RETURN(ITEM_NOT_FOUND);
 
     current_rule_route_flags = WOLFSENTRY_ATOMIC_LOAD(rule_route->flags);
 
@@ -2527,6 +2722,7 @@ static wolfsentry_errcode_t wolfsentry_route_event_dispatch_0(
         now = 0;
     } else {
         rule_route->meta.last_hit_time = now;
+        now_valid_p = 1;
     }
 
     if (rule_route->meta.purge_after &&
@@ -2566,6 +2762,14 @@ static wolfsentry_errcode_t wolfsentry_route_event_dispatch_0(
 
     /* opportunistic garbage collection, sparing the route this dispatch is still using. */
     (void)wolfsentry_route_stale_purge_1(WOLFSENTRY_CONTEXT_ARGS_OUT, route_table, NULL /* action_results */, 2, now, rule_route);
+
+    if ((! WOLFSENTRY_MASKIN_BITS(target_route->flags, WOLFSENTRY_ROUTE_FLAG_IN_TABLE)) &&
+        (target_route->purge_links.prev == NULL) &&
+        (target_route->purge_links.next == NULL))
+    {
+        target_route->purge_links.prev = &target_route->purge_links;
+        tracking_p = 1;
+    }
 
     if (trigger_event && (wolfsentry_list_ent_get_len(&trigger_event->post_action_list.header) > 0)) {
         /* for dynamic blocking, e.g. of a port scanner, one of the plugins in
@@ -2627,6 +2831,36 @@ static wolfsentry_errcode_t wolfsentry_route_event_dispatch_0(
         current_rule_route_flags = WOLFSENTRY_ATOMIC_LOAD(rule_route->flags);
     }
 
+    /* match actions can't reopen a draining route to the connections it now refuses. */
+    if (WOLFSENTRY_MASKIN_BITS(WOLFSENTRY_ATOMIC_LOAD(rule_route->flags), WOLFSENTRY_ROUTE_FLAG_PENDING_DELETE) &&
+        WOLFSENTRY_MASKIN_BITS(*action_results, WOLFSENTRY_ROUTE_CONNECT_LIKE_RESULTS))
+    {
+        connection_refused = 1;
+        WOLFSENTRY_SET_BITS(*action_results, WOLFSENTRY_ACTION_RES_REJECT);
+    }
+
+    /* find the route %track-peer-v1 recorded, unless it went away or couldn't be held. */
+    if (tracking_p && (target_route->purge_links.next == &target_route->purge_links)) {
+        tracked_vanished = 1;
+        WOLFSENTRY_SET_BITS(*action_results, WOLFSENTRY_ACTION_RES_ERROR);
+    } else if (tracking_p && (target_route->purge_links.next != NULL)) {
+        tracked_route = container_of(target_route->purge_links.next, struct wolfsentry_route, purge_links);
+        if (tracked_route->header.parent_table != &route_table->header) {
+            tracked_vanished = 1;
+            tracked_route = NULL;
+        }
+    }
+    /* a peer %track-peer-v1 tracks has its connections counted on its route, whatever
+     * else the actions inserted. */
+    if (tracked_route != NULL) {
+        if (wolfsentry_route_account_connection(WOLFSENTRY_CONTEXT_ARGS_OUT, route_table, tracked_route, wolfsentry_route_effective_config(wolfsentry, route_table, tracked_route), action_results, now_valid_p, now, &connection_refused))
+            counted_route = tracked_route;
+    } else if (tracked_vanished && (*action_results & WOLFSENTRY_ACTION_RES_CONNECT)) {
+        /* the peer's route went away or couldn't be held, leaving nothing to hold the connection. */
+        connection_refused = 1;
+        WOLFSENTRY_SET_BITS(*action_results, WOLFSENTRY_ACTION_RES_REJECT);
+    }
+
     /* if _RES_INSERTED signals that a side-effect route was created within this
      * dispatch, assume any counts were assigned to the new route, and ignore
      * them here.
@@ -2641,50 +2875,30 @@ static wolfsentry_errcode_t wolfsentry_route_event_dispatch_0(
             (void)ret;
         }
 
-        if (! (current_rule_route_flags & WOLFSENTRY_ROUTE_FLAG_DONT_COUNT_CURRENT_CONNECTIONS)) {
-            if (*action_results & WOLFSENTRY_ACTION_RES_CONNECT) {
-                uint16_t new_connection_count;
-                /* count every connection so disconnects stay balanced when the
-                 * limit changes; a zero limit only means nothing is rejected. */
-                if ((config->config.max_connection_count > 0) &&
-                    (rule_route->meta.connection_count >= config->config.max_connection_count))
-                {
-                    *action_results |= WOLFSENTRY_ACTION_RES_REJECT;
-                    ret = WOLFSENTRY_ERROR_ENCODE(OK);
-                    goto done;
-                }
-                WOLFSENTRY_ATOMIC_INCREMENT_UNSIGNED_SAFELY_BY_ONE(rule_route->meta.connection_count, new_connection_count);
-                /* with no limit a saturated counter simply stops counting; under a
-                 * limit it cannot track another connection, so refuse it. */
-                if ((config->config.max_connection_count > 0) &&
-                    ((new_connection_count == 0) || (new_connection_count > config->config.max_connection_count)))
-                {
-                    if (new_connection_count != 0)
-                        WOLFSENTRY_ATOMIC_DECREMENT_BY_ONE(rule_route->meta.connection_count);
-                    *action_results |= WOLFSENTRY_ACTION_RES_REJECT;
-                    ret = WOLFSENTRY_ERROR_ENCODE(OK);
-                    goto done;
-                }
-            } else if (*action_results & WOLFSENTRY_ACTION_RES_DISCONNECT) {
-                uint16_t new_connection_count;
-                /* decrement safely: an untimely route deletion can assign a
-                 * decrement to a different route than the one incremented. */
-                WOLFSENTRY_ATOMIC_DECREMENT_UNSIGNED_SAFELY(rule_route->meta.connection_count, 1, new_connection_count);
-                /* only an already-zero count under an enforced limit is
-                 * anomalous; with no limit, unconnected routes legitimately see
-                 * disconnects, so do not warn on them. */
-                if ((new_connection_count == MAX_UINT_OF(rule_route->meta.connection_count)) &&
-                    (config->config.max_connection_count > 0))
-                    WOLFSENTRY_WARN("_RES_DISCONNECT for route #" WOLFSENTRY_ENT_ID_FMT ", whose connection_count is already zero.", rule_route->header.id);
-            }
+        if ((tracked_route == NULL) && (! tracked_vanished) &&
+            wolfsentry_route_account_connection(WOLFSENTRY_CONTEXT_ARGS_OUT, route_table, rule_route, config, action_results, now_valid_p, now, &connection_refused))
+        {
+            counted_route = rule_route;
         }
 
-        if (*action_results & WOLFSENTRY_ACTION_RES_COMMENDABLE) {
+        if ((*action_results & WOLFSENTRY_ACTION_RES_COMMENDABLE) && (! connection_refused)) {
             WOLFSENTRY_ATOMIC_INCREMENT_UNSIGNED_SAFELY_BY_ONE(rule_route->meta.commendable_count, ret);
             (void)ret;
             if (config->config.flags & WOLFSENTRY_EVENTCONFIG_FLAG_COMMENDABLE_CLEARS_DEROGATORY)
                 WOLFSENTRY_ATOMIC_STORE(rule_route->meta.derogatory_count, 0);
         }
+    } else if ((tracked_route == NULL) && (! tracked_vanished) &&
+               (*action_results & WOLFSENTRY_ACTION_RES_DISCONNECT) &&
+               WOLFSENTRY_MASKIN_BITS(WOLFSENTRY_ATOMIC_LOAD(rule_route->flags), WOLFSENTRY_ROUTE_FLAG_PENDING_DELETE))
+    {
+        /* a draining route still releases the connections it counted, or it never drains. */
+        wolfsentry_action_res_t disconnect_only = WOLFSENTRY_ACTION_RES_DISCONNECT;
+        (void)wolfsentry_route_account_connection(WOLFSENTRY_CONTEXT_ARGS_OUT, route_table, rule_route, config, &disconnect_only, now_valid_p, now, &connection_refused);
+    }
+
+    if (connection_refused) {
+        ret = WOLFSENTRY_ERROR_ENCODE(OK);
+        goto done;
     }
 
     if (((current_rule_route_flags & WOLFSENTRY_ROUTE_FLAG_PENALTYBOXED)) &&
@@ -2819,6 +3033,31 @@ static wolfsentry_errcode_t wolfsentry_route_event_dispatch_0(
         /* no need to refresh current_rule_route_flags */
     }
 
+    /* nothing counted a CONNECT its connection limit refused, so no decision action may accept it. */
+    if (connection_refused) {
+        WOLFSENTRY_CLEAR_BITS(*action_results, WOLFSENTRY_ACTION_RES_ACCEPT);
+        WOLFSENTRY_SET_BITS(*action_results, WOLFSENTRY_ACTION_RES_REJECT);
+    }
+
+    /* a refused or failed CONNECT leaves no count behind; nothing will balance it. */
+    if ((counted_route != NULL) &&
+        ((ret < 0) || WOLFSENTRY_MASKIN_BITS(*action_results, WOLFSENTRY_ACTION_RES_REJECT)))
+    {
+        uint16_t new_connection_count;
+        WOLFSENTRY_ATOMIC_DECREMENT_UNSIGNED_SAFELY(counted_route->meta.connection_count, 1, new_connection_count);
+        /* an action may have deferred the route's delete meanwhile; finish it as a DISCONNECT would. */
+        if ((new_connection_count == 0) &&
+            WOLFSENTRY_MASKIN_BITS(WOLFSENTRY_ATOMIC_LOAD(counted_route->flags), WOLFSENTRY_ROUTE_FLAG_PENDING_DELETE))
+            wolfsentry_route_drained(WOLFSENTRY_CONTEXT_ARGS_OUT, route_table, counted_route, now_valid_p, now);
+    }
+
+    /* the held tracked route outlives any delete by the update and decision actions until here. */
+    if (tracking_p) {
+        if ((target_route->purge_links.next != NULL) && (target_route->purge_links.next != &target_route->purge_links))
+            WOLFSENTRY_WARN_ON_FAILURE(wolfsentry_route_drop_reference_1(WOLFSENTRY_CONTEXT_ARGS_OUT, container_of(target_route->purge_links.next, struct wolfsentry_route, purge_links), NULL /* action_results */));
+        WOLFSENTRY_LIST_ENT_HEADER_RESET(target_route->purge_links);
+    }
+
     if (ret < 0)
         *action_results |= WOLFSENTRY_ACTION_RES_ERROR;
 
@@ -2846,6 +3085,7 @@ static wolfsentry_errcode_t wolfsentry_route_event_dispatch_1(
         32,
         target);
     struct wolfsentry_route *rule_route = NULL;
+    int rule_route_held = 0;
     struct wolfsentry_event *trigger_event = NULL;
     wolfsentry_errcode_t ret;
     int apply_default_policy = 0;
@@ -2902,7 +3142,7 @@ static wolfsentry_errcode_t wolfsentry_route_event_dispatch_1(
             goto just_free_resources;
     }
 
-    ret = wolfsentry_route_lookup_0(WOLFSENTRY_CONTEXT_ARGS_OUT, route_table, target_route, 0 /* exact_p */, inexact_matches, &rule_route, action_results);
+    ret = wolfsentry_route_lookup_0(WOLFSENTRY_CONTEXT_ARGS_OUT, route_table, target_route, 0 /* exact_p */, inexact_matches, &rule_route, action_results, 1 /* count_hit_p */);
     if (WOLFSENTRY_IS_SUCCESS(ret)) {
         /* continue */
     }
@@ -2944,6 +3184,14 @@ static wolfsentry_errcode_t wolfsentry_route_event_dispatch_1(
                 goto just_free_resources;
             }
         }
+    } else {
+        /* an action can delete the matched route, so hold it until dispatch is done. */
+        WOLFSENTRY_REFCOUNT_INCREMENT(rule_route->header.refcount, ret);
+        if (ret < 0) {
+            rule_route = NULL;
+            goto just_free_resources;
+        }
+        rule_route_held = 1;
     }
 
     ret = wolfsentry_route_event_dispatch_0(WOLFSENTRY_CONTEXT_ARGS_OUT, trigger_event ? trigger_event : route_table->default_event, caller_arg, target_route, route_table, rule_route, action_results);
@@ -2953,7 +3201,7 @@ static wolfsentry_errcode_t wolfsentry_route_event_dispatch_1(
 
   just_free_resources:
 
-    if ((rule_route != NULL) && (! WOLFSENTRY_CHECK_BITS(rule_route->flags, WOLFSENTRY_ROUTE_FLAG_IN_TABLE)))
+    if ((rule_route != NULL) && (rule_route_held || (! WOLFSENTRY_CHECK_BITS(rule_route->flags, WOLFSENTRY_ROUTE_FLAG_IN_TABLE))))
         WOLFSENTRY_WARN_ON_FAILURE(wolfsentry_route_drop_reference_1(WOLFSENTRY_CONTEXT_ARGS_OUT, rule_route, NULL /* action_results */));
 
     if ((target_route != NULL) && (target_route != &target.target))
@@ -3140,7 +3388,12 @@ static wolfsentry_errcode_t wolfsentry_route_event_dispatch_by_id_1(
 
     route_table = (struct wolfsentry_route_table *)route->header.parent_table;
 
-    ret = wolfsentry_route_event_dispatch_0(WOLFSENTRY_CONTEXT_ARGS_OUT, trigger_event ? trigger_event : route_table->default_event, caller_arg, route /* target_route */, (struct wolfsentry_route_table *)route->header.parent_table, route /* rule_route */, action_results);
+    /* an action can delete the route, so hold it until dispatch is done. */
+    WOLFSENTRY_REFCOUNT_INCREMENT(route->header.refcount, ret);
+    if (ret < 0)
+        goto out;
+    ret = wolfsentry_route_event_dispatch_0(WOLFSENTRY_CONTEXT_ARGS_OUT, trigger_event ? trigger_event : route_table->default_event, caller_arg, route /* target_route */, route_table, route /* rule_route */, action_results);
+    WOLFSENTRY_WARN_ON_FAILURE(wolfsentry_route_drop_reference_1(WOLFSENTRY_CONTEXT_ARGS_OUT, route, NULL /* action_results */));
 
   out:
     if (trigger_event)
@@ -3211,7 +3464,12 @@ static wolfsentry_errcode_t wolfsentry_route_event_dispatch_by_route_1(
 
     route_table = (struct wolfsentry_route_table *)route->header.parent_table;
 
-    ret = wolfsentry_route_event_dispatch_0(WOLFSENTRY_CONTEXT_ARGS_OUT, trigger_event ? trigger_event : route_table->default_event, caller_arg, route /* target_route */, (struct wolfsentry_route_table *)route->header.parent_table, route /* rule_route */, action_results);
+    /* an action can delete the route, so hold it until dispatch is done. */
+    WOLFSENTRY_REFCOUNT_INCREMENT(route->header.refcount, ret);
+    if (ret < 0)
+        goto out;
+    ret = wolfsentry_route_event_dispatch_0(WOLFSENTRY_CONTEXT_ARGS_OUT, trigger_event ? trigger_event : route_table->default_event, caller_arg, route /* target_route */, route_table, route /* rule_route */, action_results);
+    WOLFSENTRY_WARN_ON_FAILURE(wolfsentry_route_drop_reference_1(WOLFSENTRY_CONTEXT_ARGS_OUT, route, NULL /* action_results */));
 
   out:
     if (trigger_event)
@@ -3276,12 +3534,35 @@ WOLFSENTRY_API wolfsentry_errcode_t wolfsentry_route_purge_time_set(
     WOLFSENTRY_HAVE_MUTEX_OR_RETURN();
     if (route->header.parent_table == NULL)
         WOLFSENTRY_ERROR_RETURN(NOT_PERMITTED);
+    /* a draining route is found only through the purge list, so it must stay on it. */
+    if ((purge_after == 0) && WOLFSENTRY_MASKIN_BITS(route->flags, WOLFSENTRY_ROUTE_FLAG_PENDING_DELETE))
+        WOLFSENTRY_ERROR_RETURN(INCOMPATIBLE_STATE);
     if (route->meta.purge_after)
         wolfsentry_list_ent_delete(&((struct wolfsentry_route_table *)route->header.parent_table)->purge_list, &route->purge_links);
     route->meta.purge_after = purge_after;
     if (route->meta.purge_after)
         wolfsentry_route_purge_list_insert((struct wolfsentry_route_table *)route->header.parent_table, route);
     WOLFSENTRY_RETURN_OK;
+}
+
+/* a drained route left off the purge queue is the one kind waiting on a future purge time. */
+static int wolfsentry_route_purge_list_has_unqueued_drain(
+    const struct wolfsentry_route_table *table,
+    wolfsentry_time_t now)
+{
+    const struct wolfsentry_list_ent_header *cursor;
+    const struct wolfsentry_route *route;
+
+    for (cursor = table->purge_list.tail; cursor != NULL; cursor = cursor->prev) {
+        route = WOLFSENTRY_ROUTE_PURGE_HEADER_TO_TABLE_ENT_HEADER(cursor);
+        if ((route->meta.purge_after > now) &&
+            WOLFSENTRY_MASKIN_BITS(WOLFSENTRY_ATOMIC_LOAD(route->flags), WOLFSENTRY_ROUTE_FLAG_PENDING_DELETE) &&
+            (WOLFSENTRY_ATOMIC_LOAD(route->meta.connection_count) == 0))
+        {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static wolfsentry_errcode_t wolfsentry_route_stale_purge_1(
@@ -3298,6 +3579,8 @@ static wolfsentry_errcode_t wolfsentry_route_stale_purge_1(
     struct wolfsentry_list_ent_header *cursor;
     int examined = 0;
     wolfsentry_time_t requeue_delay = 0;
+    unsigned int drains_unqueued = 0;
+    int sweep_drained = 0;
 #ifdef WOLFSENTRY_THREADSAFE
     int have_mutex = 0;
     int got_lock = 0;
@@ -3311,7 +3594,9 @@ static wolfsentry_errcode_t wolfsentry_route_stale_purge_1(
     if (table) {
         WOLFSENTRY_HAVE_A_LOCK_OR_RETURN();
         if ((! table->purge_list.tail) ||
-            ((mode != 3) && (WOLFSENTRY_ROUTE_PURGE_HEADER_TO_TABLE_ENT_HEADER(table->purge_list.tail)->meta.purge_after > now)))
+            ((mode != 3) &&
+             ((mode == 2) || (WOLFSENTRY_ATOMIC_LOAD(table->drains_unqueued) == 0)) &&
+             (WOLFSENTRY_ROUTE_PURGE_HEADER_TO_TABLE_ENT_HEADER(table->purge_list.tail)->meta.purge_after > now)))
             WOLFSENTRY_ERROR_RETURN(ALREADY);
     }
 
@@ -3348,6 +3633,10 @@ static wolfsentry_errcode_t wolfsentry_route_stale_purge_1(
     if (! table)
         table = wolfsentry->routes;
 
+    /* a drained route whose requeue could not take the lock is due whatever its purge time. */
+    drains_unqueued = WOLFSENTRY_ATOMIC_LOAD(table->drains_unqueued);
+    sweep_drained = (mode < 2) && (drains_unqueued != 0);
+
     while (table->purge_list.tail) {
         struct wolfsentry_route *route = NULL;
         int found = 0;
@@ -3355,7 +3644,7 @@ static wolfsentry_errcode_t wolfsentry_route_stale_purge_1(
         wolfsentry_time_t idle = 0;
         /* re-scan from the most stale entry each pass, because a delete runs
          * application callbacks that can mutate the purge list; skip routes
-         * that still have a live connection within the idle limit so one
+         * with a live connection under a limit, within the idle limit, so one
          * protected route does not strand the expired routes behind it. */
         for (cursor = table->purge_list.tail; cursor != NULL; cursor = cursor->prev) {
             /* the per-dispatch purge runs on the packet path, so bound its scan */
@@ -3365,12 +3654,18 @@ static wolfsentry_errcode_t wolfsentry_route_stale_purge_1(
             if (route == exclude_route)
                 continue;
             if (mode != 3) {
-                if (route->meta.purge_after > now)
-                    break;
+                if (route->meta.purge_after > now) {
+                    if (! sweep_drained)
+                        break;
+                    if (! (WOLFSENTRY_MASKIN_BITS(WOLFSENTRY_ATOMIC_LOAD(route->flags), WOLFSENTRY_ROUTE_FLAG_PENDING_DELETE) &&
+                           (WOLFSENTRY_ATOMIC_LOAD(route->meta.connection_count) == 0)))
+                        continue;
+                }
                 /* a route never hit since insertion has been idle since its insertion */
                 idle = WOLFSENTRY_DIFF_TIME(now, (route->meta.last_hit_time > route->meta.insert_time) ? route->meta.last_hit_time : route->meta.insert_time);
                 if ((route->meta.connection_count > 0) &&
                     (! (route->flags & WOLFSENTRY_ROUTE_FLAG_PENDING_DELETE)) &&
+                    wolfsentry_route_connection_limit_in_force(wolfsentry, table, route) &&
                     ((table->max_purgeable_idle_time <= 0) || (idle <= table->max_purgeable_idle_time)))
                 {
                     if (mode != 2)
@@ -3402,11 +3697,8 @@ static wolfsentry_errcode_t wolfsentry_route_stale_purge_1(
             /* an open connection is activity: refresh from the route's own idle
              * time, floored at the margin so it cannot re-expire immediately.
              */
-            const struct wolfsentry_event *parent_event = route->parent_event ? route->parent_event : table->default_event;
-            const struct wolfsentry_eventconfig_internal *config =
-                (parent_event && parent_event->config) ? parent_event->config : &wolfsentry->config;
             wolfsentry_time_t delay;
-            ret = wolfsentry_route_effective_idle_time(wolfsentry, config, &delay);
+            ret = wolfsentry_route_effective_idle_time(wolfsentry, wolfsentry_route_effective_config(wolfsentry, table, route), &delay);
             if (ret < 0) {
 #ifdef WOLFSENTRY_THREADSAFE
                 if (got_lock)
@@ -3436,6 +3728,13 @@ static wolfsentry_errcode_t wolfsentry_route_stale_purge_1(
         ++n;
         if (mode >= 1)
              break;
+    }
+    /* a sweep that leaves none of the misses counted before it behind clears them,
+     * but not any counted since. */
+    if (sweep_drained &&
+        ((mode == 0) || (n == 0) || (! wolfsentry_route_purge_list_has_unqueued_drain(table, now))))
+    {
+        (void)WOLFSENTRY_ATOMIC_DECREMENT(table->drains_unqueued, drains_unqueued);
     }
 #ifdef WOLFSENTRY_THREADSAFE
     if (got_lock)
@@ -3519,6 +3818,9 @@ WOLFSENTRY_API wolfsentry_errcode_t wolfsentry_route_flush_table(
         (wolfsentry_map_function_t)wolfsentry_route_delete_for_filter,
         &args,
         action_results);
+    /* the flush deleted every drained route the purge had yet to sweep for. */
+    if (ret >= 0)
+        WOLFSENTRY_ATOMIC_STORE(table->drains_unqueued, 0U);
     WOLFSENTRY_ERROR_UNLOCK_AND_RERETURN(ret);
 }
 
@@ -5133,6 +5435,7 @@ static wolfsentry_errcode_t wolfsentry_route_table_reset(
     WOLFSENTRY_CONTEXT_ARGS_NOT_USED;
     WOLFSENTRY_TABLE_HEADER_RESET(*table);
     ((struct wolfsentry_route_table *)table)->last_af_wildcard_route = NULL;
+    WOLFSENTRY_ATOMIC_STORE(((struct wolfsentry_route_table *)table)->drains_unqueued, 0U);
     WOLFSENTRY_RETURN_OK;
 }
 
@@ -5170,6 +5473,8 @@ WOLFSENTRY_LOCAL wolfsentry_errcode_t wolfsentry_route_table_clone_header(
         ((struct wolfsentry_route_table *)src_table)->default_policy;
     ((struct wolfsentry_route_table *)dest_table)->default_policy_configured =
         ((struct wolfsentry_route_table *)src_table)->default_policy_configured;
+    ((struct wolfsentry_route_table *)dest_table)->drains_unqueued =
+        WOLFSENTRY_ATOMIC_LOAD(((struct wolfsentry_route_table *)src_table)->drains_unqueued);
 
     if (((struct wolfsentry_route_table *)src_table)->default_event != NULL) {
         struct wolfsentry_event *default_event;
@@ -5241,6 +5546,11 @@ WOLFSENTRY_LOCAL wolfsentry_errcode_t wolfsentry_route_copy_metadata(
 
     WOLFSENTRY_HAVE_MUTEX_OR_RETURN();
     WOLFSENTRY_HAVE_MUTEX_OR_RETURN_EX(dest_context);
+
+    /* the copied routes can bring drained ones the purge must sweep for.  a clone already
+     * carries its source's count, so keep the larger rather than adding them. */
+    if (WOLFSENTRY_ATOMIC_LOAD(to_table->drains_unqueued) < WOLFSENTRY_ATOMIC_LOAD(from_table->drains_unqueued))
+        WOLFSENTRY_ATOMIC_STORE(to_table->drains_unqueued, WOLFSENTRY_ATOMIC_LOAD(from_table->drains_unqueued));
 
     for (from_i = (struct wolfsentry_route *)from_table->header.head,
              to_i = (struct wolfsentry_route *)to_table->header.head;

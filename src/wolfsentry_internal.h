@@ -415,6 +415,7 @@ struct wolfsentry_route_table {
     struct wolfsentry_route *fallthrough_route; /* used as the rule_route when no rule_route is matched or inserted. */
     struct wolfsentry_route *last_af_wildcard_route; /* last ent in the wildcard-AF span, if any. */
     wolfsentry_action_res_t default_policy;
+    unsigned int drains_unqueued; /* drained routes the purge list could not be updated for. */
     wolfsentry_priority_t highest_priority_route_in_table;
 #ifdef WOLFSENTRY_ADDR_BITMASK_MATCHING
     wolfsentry_addr_family_t n_bitmask_matching_afs;
@@ -586,6 +587,10 @@ WOLFSENTRY_LOCAL wolfsentry_errcode_t wolfsentry_route_table_clone_header(
 WOLFSENTRY_LOCAL_VOID wolfsentry_route_table_free(
     WOLFSENTRY_CONTEXT_ARGS_IN,
     struct wolfsentry_route_table **route_table);
+WOLFSENTRY_LOCAL_VOID wolfsentry_route_target_set_tracked_id(
+    WOLFSENTRY_CONTEXT_ARGS_IN,
+    const struct wolfsentry_route *target_route,
+    wolfsentry_ent_id_t id);
 WOLFSENTRY_LOCAL wolfsentry_errcode_t wolfsentry_route_copy_metadata(
     WOLFSENTRY_CONTEXT_ARGS_IN,
     struct wolfsentry_route_table *from_table,

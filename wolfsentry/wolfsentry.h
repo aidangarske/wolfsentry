@@ -1862,7 +1862,7 @@ WOLFSENTRY_API wolfsentry_errcode_t wolfsentry_route_delete_from_table(
    \param action_results a pointer to results of the delete action -- all bits are cleared on entry.
    \param n_deleted a counter for the number of entries deleted
 
-   \return WOLFSENTRY_IS_SUCCESS(ret) is true on success.
+   \return WOLFSENTRY_IS_SUCCESS(ret) is true on success.  If the route has open connections and its event config sets `max_connection_count`, deletion is deferred and the success code is `DEFERRED`.  The route then drains: dispatches carrying `WOLFSENTRY_ACTION_RES_CONNECT`, `_CONNECTING_OUT`, `_BINDING`, or `_LISTENING` no longer match it, other traffic still does, and once its last connection closes it matches nothing and is reclaimed by the next purge.  Inserting an identical route before reclamation cancels the delete and returns `ALREADY_OK`, except when `%track-peer-v1` reinserts a route that still has open connections: the peer's new connection is counted on the draining route, or refused at its limit, and the delete still completes.  A route with no limit in force is always deleted at once.
 
    \sa WOLFSENTRY_CONTEXT_ARGS_IN
 */
@@ -1886,7 +1886,7 @@ WOLFSENTRY_API wolfsentry_errcode_t wolfsentry_route_delete(
    \param trigger_label_len the length of the trigger_label parameter
    \param action_results a pointer to results of the delete action -- all bits are cleared on entry.
 
-   \return WOLFSENTRY_IS_SUCCESS(ret) is true on success.
+   \return WOLFSENTRY_IS_SUCCESS(ret) is true on success.  If the route has open connections and its event config sets `max_connection_count`, deletion is deferred and the success code is `DEFERRED`.  The route then drains: dispatches carrying `WOLFSENTRY_ACTION_RES_CONNECT`, `_CONNECTING_OUT`, `_BINDING`, or `_LISTENING` no longer match it, other traffic still does, and once its last connection closes it matches nothing and is reclaimed by the next purge.  Inserting an identical route before reclamation cancels the delete and returns `ALREADY_OK`, except when `%track-peer-v1` reinserts a route that still has open connections: the peer's new connection is counted on the draining route, or refused at its limit, and the delete still completes.  A route with no limit in force is always deleted at once.
 
    \sa WOLFSENTRY_CONTEXT_ARGS_IN
 */
@@ -2262,7 +2262,7 @@ WOLFSENTRY_API wolfsentry_errcode_t wolfsentry_route_event_dispatch_by_id(
     void *caller_arg, /* passed to action callback(s) as the caller_arg. */
     wolfsentry_action_res_t *action_results
     );
-    /*!< \brief Variant of wolfsentry_route_event_dispatch() that preselects the matched route by ID, mainly for use by application code that tracks ID/session relationships. */
+    /*!< \brief Variant of wolfsentry_route_event_dispatch() that preselects the matched route by ID, mainly for use by application code that tracks ID/session relationships.  A route whose deferred delete excludes the dispatch, as described for wolfsentry_route_delete(), gives `ITEM_NOT_FOUND`. */
 
 WOLFSENTRY_API wolfsentry_errcode_t wolfsentry_route_event_dispatch_by_id_with_inited_result(
     WOLFSENTRY_CONTEXT_ARGS_IN,
@@ -2272,7 +2272,7 @@ WOLFSENTRY_API wolfsentry_errcode_t wolfsentry_route_event_dispatch_by_id_with_i
     void *caller_arg, /* passed to action callback(s) as the caller_arg. */
     wolfsentry_action_res_t *action_results
     );
-    /*!< \brief Variant of wolfsentry_route_event_dispatch() that preselects the matched route by ID, and doesn't clear \p action_results on entry, mainly for use by application code that tracks ID/session relationships. */
+    /*!< \brief Variant of wolfsentry_route_event_dispatch() that preselects the matched route by ID, and doesn't clear \p action_results on entry, mainly for use by application code that tracks ID/session relationships.  A route whose deferred delete excludes the dispatch, as described for wolfsentry_route_delete(), gives `ITEM_NOT_FOUND`. */
 
 WOLFSENTRY_API wolfsentry_errcode_t wolfsentry_route_event_dispatch_by_route(
     WOLFSENTRY_CONTEXT_ARGS_IN,
@@ -2282,7 +2282,7 @@ WOLFSENTRY_API wolfsentry_errcode_t wolfsentry_route_event_dispatch_by_route(
     void *caller_arg, /* passed to action callback(s) as the caller_arg. */
     wolfsentry_action_res_t *action_results
     );
-    /*!< \brief Variant of wolfsentry_route_event_dispatch() that preselects the matched route with the supplied route pointer, mainly for use by application code that tracks route/session relationships. */
+    /*!< \brief Variant of wolfsentry_route_event_dispatch() that preselects the matched route with the supplied route pointer, mainly for use by application code that tracks route/session relationships.  A route whose deferred delete excludes the dispatch, as described for wolfsentry_route_delete(), gives `ITEM_NOT_FOUND`. */
 
 WOLFSENTRY_API wolfsentry_errcode_t wolfsentry_route_event_dispatch_by_route_with_inited_result(
     WOLFSENTRY_CONTEXT_ARGS_IN,
@@ -2292,7 +2292,7 @@ WOLFSENTRY_API wolfsentry_errcode_t wolfsentry_route_event_dispatch_by_route_wit
     void *caller_arg, /* passed to action callback(s) as the caller_arg. */
     wolfsentry_action_res_t *action_results
     );
-    /*!< \brief Variant of wolfsentry_route_event_dispatch() that preselects the matched route with the supplied route pointer, and doesn't clear \p action_results on entry, mainly for use by application code that tracks route/session relationships. */
+    /*!< \brief Variant of wolfsentry_route_event_dispatch() that preselects the matched route with the supplied route pointer, and doesn't clear \p action_results on entry, mainly for use by application code that tracks route/session relationships.  A route whose deferred delete excludes the dispatch, as described for wolfsentry_route_delete(), gives `ITEM_NOT_FOUND`. */
 
 WOLFSENTRY_API int wolfsentry_packet_filter_denies(
     wolfsentry_errcode_t dispatch_ret,
@@ -2327,7 +2327,7 @@ WOLFSENTRY_API wolfsentry_errcode_t wolfsentry_route_purge_time_set(
     WOLFSENTRY_CONTEXT_ARGS_IN,
     struct wolfsentry_route *route,
     wolfsentry_time_t purge_after);
-    /*!< \brief Set the time after which `route` in `table` is to be subject to automatic purge.  `0` sets the route as persistent.  Caller must have a mutex on the context at entry. */
+    /*!< \brief Set the time after which `route` in `table` is to be subject to automatic purge.  `0` sets the route as persistent, except on a route whose deletion is deferred until its connections close, which returns `INCOMPATIBLE_STATE`.  Caller must have a mutex on the context at entry. */
 
 /*!
    \brief Purges all stale (expired) routes from \p table

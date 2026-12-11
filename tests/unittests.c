@@ -7964,6 +7964,32 @@ static wolfsentry_errcode_t regression_fake_get_time(void *context, wolfsentry_t
     WOLFSENTRY_RETURN_OK;
 }
 
+static wolfsentry_errcode_t regression_failing_get_time(void *context, wolfsentry_time_t *now) {
+    (void)context;
+    (void)now;
+    WOLFSENTRY_ERROR_RETURN(SYS_OP_FAILED);
+}
+
+#ifdef WOLFSENTRY_THREADSAFE
+struct regression_disconnect_args {
+    struct wolfsentry_context *wolfsentry;
+    const char *remote_addr;
+    wolfsentry_errcode_t ret;
+};
+
+static void *regression_disconnect_routine(void *routine_arg) {
+    struct regression_disconnect_args *args = (struct regression_disconnect_args *)routine_arg;
+    struct wolfsentry_context *wolfsentry = args->wolfsentry;
+    wolfsentry_ent_id_t matched_id;
+    wolfsentry_action_res_t action_results;
+    WOLFSENTRY_THREAD_HEADER(WOLFSENTRY_THREAD_FLAG_NONE);
+    WOLFSENTRY_EXIT_ON_FAILURE(WOLFSENTRY_THREAD_GET_ERROR);
+    args->ret = regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, args->remote_addr, WOLFSENTRY_ACTION_RES_DISCONNECT, &matched_id, &action_results);
+    WOLFSENTRY_EXIT_ON_FAILURE(WOLFSENTRY_THREAD_TAILER(WOLFSENTRY_THREAD_FLAG_NONE));
+    return 0;
+}
+#endif
+
 /* every reading is later than the last, so two readings never agree. */
 static wolfsentry_errcode_t regression_ticking_get_time(void *context, wolfsentry_time_t *now) {
     (void)context;
@@ -7988,6 +8014,34 @@ static wolfsentry_errcode_t regression_route_meta(
     unlock_ret = wolfsentry_context_unlock(WOLFSENTRY_CONTEXT_ARGS_OUT);
     if (ret >= 0)
         ret = unlock_ret;
+    return ret;
+}
+
+/* dispatch straight to a route, by ID or by route pointer, skipping lookup. */
+static wolfsentry_errcode_t regression_dispatch_direct(
+    WOLFSENTRY_CONTEXT_ARGS_IN,
+    wolfsentry_ent_id_t id,
+    int by_route_p,
+    wolfsentry_action_res_t initial_results,
+    wolfsentry_action_res_t *action_results)
+{
+    struct wolfsentry_route *route = NULL;
+    wolfsentry_errcode_t ret, unlock_ret;
+
+    *action_results = initial_results;
+    if (! by_route_p)
+        ret = wolfsentry_route_event_dispatch_by_id_with_inited_result(WOLFSENTRY_CONTEXT_ARGS_OUT, id, NULL /* event_label */, 0, NULL /* caller_arg */, action_results);
+    else {
+        ret = wolfsentry_context_lock_shared(WOLFSENTRY_CONTEXT_ARGS_OUT);
+        if (ret >= 0) {
+            ret = wolfsentry_table_ent_get_by_id(WOLFSENTRY_CONTEXT_ARGS_OUT, id, (struct wolfsentry_table_ent_header **)&route);
+            if (ret >= 0)
+                ret = wolfsentry_route_event_dispatch_by_route_with_inited_result(WOLFSENTRY_CONTEXT_ARGS_OUT, route, NULL /* event_label */, 0, NULL /* caller_arg */, action_results);
+            unlock_ret = wolfsentry_context_unlock(WOLFSENTRY_CONTEXT_ARGS_OUT);
+            if (ret >= 0)
+                ret = unlock_ret;
+        }
+    }
     return ret;
 }
 
@@ -8027,6 +8081,28 @@ static wolfsentry_errcode_t regression_insert_pbox_event(
     event_config.penaltybox_duration = penaltybox_duration;
     event_config.flags = flags;
     return wolfsentry_event_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, label, -1, 10, &event_config, WOLFSENTRY_EVENT_FLAG_NONE, NULL /* id */);
+}
+
+static wolfsentry_errcode_t regression_insert_limit_event(
+    WOLFSENTRY_CONTEXT_ARGS_IN,
+    const char *label,
+    uint32_t max_connection_count)
+{
+    struct wolfsentry_eventconfig event_config;
+
+    memset(&event_config, 0, sizeof event_config);
+    event_config.route_private_data_size = PRIVATE_DATA_SIZE;
+    event_config.route_private_data_alignment = PRIVATE_DATA_ALIGNMENT;
+    event_config.max_connection_count = max_connection_count;
+    return wolfsentry_event_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, label, -1, 10, &event_config, WOLFSENTRY_EVENT_FLAG_NONE, NULL /* id */);
+}
+
+static wolfsentry_errcode_t regression_delete(
+    WOLFSENTRY_CONTEXT_ARGS_IN,
+    wolfsentry_ent_id_t id)
+{
+    wolfsentry_action_res_t action_results;
+    return wolfsentry_route_delete_by_id(WOLFSENTRY_CONTEXT_ARGS_OUT, NULL /* caller_arg */, id, NULL /* trigger_label */, 0, &action_results);
 }
 
 static wolfsentry_errcode_t test_regression_route_timing(void) {
@@ -8219,7 +8295,7 @@ static wolfsentry_errcode_t test_regression_connection_count_zero_limit(void) {
     struct wolfsentry_route_metadata_exports meta;
     struct wolfsentry_eventconfig limit_config;
     wolfsentry_action_res_t action_results;
-    wolfsentry_ent_id_t id, matched_id;
+    wolfsentry_ent_id_t id, matched_id, drop_id, purge_id;
 #ifdef WOLFSENTRY_HAVE_DESIGNATED_INITIALIZERS
     static const struct wolfsentry_eventconfig config = { .route_private_data_size = PRIVATE_DATA_SIZE, .route_private_data_alignment = PRIVATE_DATA_ALIGNMENT };
 #else
@@ -8257,6 +8333,24 @@ static wolfsentry_errcode_t test_regression_connection_count_zero_limit(void) {
     WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, id, &meta));
     WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 0);
 
+    /* once the limit is removed, an open connection neither defers a delete
+     * nor protects an expired route from purge. */
+    limit_config.max_connection_count = 2;
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_update_config(WOLFSENTRY_CONTEXT_ARGS_OUT, "zerolimit", -1, &limit_config));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x08\x09\x02", 32, "zerolimit", WOLFSENTRY_ROUTE_FLAG_NONE, &drop_id));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x08\x09\x03", 32, "zerolimit", WOLFSENTRY_ROUTE_FLAG_NONE, &purge_id));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x08\x09\x02", WOLFSENTRY_ACTION_RES_CONNECT, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x08\x09\x03", WOLFSENTRY_ACTION_RES_CONNECT, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, purge_id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 1);
+    limit_config.max_connection_count = 0;
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_update_config(WOLFSENTRY_CONTEXT_ARGS_OUT, "zerolimit", -1, &limit_config));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_SUCCESS(OK, regression_delete(WOLFSENTRY_CONTEXT_ARGS_OUT, drop_id));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_FAILURE(ITEM_NOT_FOUND, regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, drop_id, &meta));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_set_purge_time(WOLFSENTRY_CONTEXT_ARGS_OUT, purge_id, 1));
+    WOLFSENTRY_EXIT_ON_FALSE(regression_purge_ok(wolfsentry_route_stale_purge(WOLFSENTRY_CONTEXT_ARGS_OUT, NULL, NULL)));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_FAILURE(ITEM_NOT_FOUND, regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, purge_id, &meta));
+
     WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_shutdown(WOLFSENTRY_CONTEXT_ARGS_OUT_EX(&wolfsentry)));
     WOLFSENTRY_EXIT_ON_FAILURE(WOLFSENTRY_THREAD_TAILER(WOLFSENTRY_THREAD_FLAG_NONE));
     WOLFSENTRY_RETURN_OK;
@@ -8271,9 +8365,9 @@ static wolfsentry_errcode_t test_regression_purge_list_reinsert(void) {
     static const char * const addrs[3] = { "\x0A\x08\x0A\x01", "\x0A\x08\x0A\x02", "\x0A\x08\x0A\x03" };
     int i;
 #ifdef WOLFSENTRY_HAVE_DESIGNATED_INITIALIZERS
-    static const struct wolfsentry_eventconfig config = { .route_private_data_size = PRIVATE_DATA_SIZE, .route_private_data_alignment = PRIVATE_DATA_ALIGNMENT };
+    static const struct wolfsentry_eventconfig config = { .route_private_data_size = PRIVATE_DATA_SIZE, .route_private_data_alignment = PRIVATE_DATA_ALIGNMENT, .max_connection_count = 10 };
 #else
-    static const struct wolfsentry_eventconfig config = { PRIVATE_DATA_SIZE, PRIVATE_DATA_ALIGNMENT, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    static const struct wolfsentry_eventconfig config = { PRIVATE_DATA_SIZE, PRIVATE_DATA_ALIGNMENT, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 #endif
 
     WOLFSENTRY_THREAD_HEADER_CHECKED(WOLFSENTRY_THREAD_FLAG_NONE);
@@ -8341,9 +8435,9 @@ static wolfsentry_errcode_t test_regression_bounded_purge_progress(void) {
     byte addr[4] = { 0x0A, 0x08, 0x0B, 0x00 };
     int i;
 #ifdef WOLFSENTRY_HAVE_DESIGNATED_INITIALIZERS
-    static const struct wolfsentry_eventconfig config = { .route_private_data_size = PRIVATE_DATA_SIZE, .route_private_data_alignment = PRIVATE_DATA_ALIGNMENT };
+    static const struct wolfsentry_eventconfig config = { .route_private_data_size = PRIVATE_DATA_SIZE, .route_private_data_alignment = PRIVATE_DATA_ALIGNMENT, .max_connection_count = 10 };
 #else
-    static const struct wolfsentry_eventconfig config = { PRIVATE_DATA_SIZE, PRIVATE_DATA_ALIGNMENT, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    static const struct wolfsentry_eventconfig config = { PRIVATE_DATA_SIZE, PRIVATE_DATA_ALIGNMENT, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 #endif
 
     WOLFSENTRY_THREAD_HEADER_CHECKED(WOLFSENTRY_THREAD_FLAG_NONE);
@@ -8403,9 +8497,9 @@ static wolfsentry_errcode_t test_regression_purge_idle_edges(void) {
     wolfsentry_ent_id_t id, matched_id;
     byte addr[4] = { 0x0A, 0x08, 0x0C, 0x01 };
 #ifdef WOLFSENTRY_HAVE_DESIGNATED_INITIALIZERS
-    static const struct wolfsentry_eventconfig config = { .route_private_data_size = PRIVATE_DATA_SIZE, .route_private_data_alignment = PRIVATE_DATA_ALIGNMENT };
+    static const struct wolfsentry_eventconfig config = { .route_private_data_size = PRIVATE_DATA_SIZE, .route_private_data_alignment = PRIVATE_DATA_ALIGNMENT, .max_connection_count = 10 };
 #else
-    static const struct wolfsentry_eventconfig config = { PRIVATE_DATA_SIZE, PRIVATE_DATA_ALIGNMENT, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    static const struct wolfsentry_eventconfig config = { PRIVATE_DATA_SIZE, PRIVATE_DATA_ALIGNMENT, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 #endif
 
     WOLFSENTRY_THREAD_HEADER_CHECKED(WOLFSENTRY_THREAD_FLAG_NONE);
@@ -8473,9 +8567,9 @@ static wolfsentry_errcode_t test_regression_purge_zombie(void) {
     wolfsentry_action_res_t action_results;
     wolfsentry_ent_id_t id, matched_id, event_id;
 #ifdef WOLFSENTRY_HAVE_DESIGNATED_INITIALIZERS
-    static const struct wolfsentry_eventconfig config = { .route_private_data_size = PRIVATE_DATA_SIZE, .route_private_data_alignment = PRIVATE_DATA_ALIGNMENT };
+    static const struct wolfsentry_eventconfig config = { .route_private_data_size = PRIVATE_DATA_SIZE, .route_private_data_alignment = PRIVATE_DATA_ALIGNMENT, .max_connection_count = 10 };
 #else
-    static const struct wolfsentry_eventconfig config = { PRIVATE_DATA_SIZE, PRIVATE_DATA_ALIGNMENT, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    static const struct wolfsentry_eventconfig config = { PRIVATE_DATA_SIZE, PRIVATE_DATA_ALIGNMENT, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 #endif
 
     WOLFSENTRY_THREAD_HEADER_CHECKED(WOLFSENTRY_THREAD_FLAG_NONE);
@@ -8621,6 +8715,387 @@ static wolfsentry_errcode_t test_regression_prefix_specificity(void) {
     WOLFSENTRY_RETURN_OK;
 }
 
+/* route lifetime driven by connection_count: route protection applies only
+ * under a limit, refused CONNECTs leave no count, and a deferred delete drains.
+ */
+/* a match action that turns the dispatch into a CONNECT. */
+static wolfsentry_errcode_t regression_add_connect_action(
+    WOLFSENTRY_CONTEXT_ARGS_IN,
+    const struct wolfsentry_action *action,
+    void *handler_context,
+    void *caller_arg,
+    const struct wolfsentry_event *event,
+    wolfsentry_action_type_t action_type,
+    const struct wolfsentry_route *target_route,
+    struct wolfsentry_route_table *route_table,
+    struct wolfsentry_route *rule_route,
+    wolfsentry_action_res_t *action_results)
+{
+    WOLFSENTRY_CONTEXT_ARGS_NOT_USED;
+    (void)action;
+    (void)handler_context;
+    (void)caller_arg;
+    (void)event;
+    (void)action_type;
+    (void)target_route;
+    (void)route_table;
+    (void)rule_route;
+    WOLFSENTRY_SET_BITS(*action_results, WOLFSENTRY_ACTION_RES_CONNECT);
+    WOLFSENTRY_RETURN_OK;
+}
+
+static wolfsentry_errcode_t test_regression_route_lifecycle(void) {
+    struct wolfsentry_context *wolfsentry;
+    struct wolfsentry_route_metadata_exports meta;
+    wolfsentry_action_res_t action_results;
+    wolfsentry_ent_id_t id, matched_id, drained_id;
+    struct wolfsentry_eventconfig adds_config;
+    int by_route_p;
+    int n_exchanges;
+    const wolfsentry_time_t long_time = (wolfsentry_time_t)(MAX_SINT_OF(regression_fake_now) / 8);
+    struct wolfsentry_context *ctx_clone = NULL;
+#ifdef WOLFSENTRY_THREADSAFE
+    struct regression_disconnect_args disconnect_args;
+    pthread_t disconnect_thread;
+#endif
+#ifdef WOLFSENTRY_HAVE_DESIGNATED_INITIALIZERS
+    static const struct wolfsentry_eventconfig config = { .route_private_data_size = PRIVATE_DATA_SIZE, .route_private_data_alignment = PRIVATE_DATA_ALIGNMENT };
+#else
+    static const struct wolfsentry_eventconfig config = { PRIVATE_DATA_SIZE, PRIVATE_DATA_ALIGNMENT, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+#endif
+
+    WOLFSENTRY_THREAD_HEADER_CHECKED(WOLFSENTRY_THREAD_FLAG_NONE);
+
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_init_ex(
+            wolfsentry_build_settings,
+            WOLFSENTRY_CONTEXT_ARGS_OUT_EX(WOLFSENTRY_TEST_HPI),
+            &config,
+            &wolfsentry,
+            WOLFSENTRY_INIT_FLAG_NONE));
+
+    regression_fake_now = 1000000;
+    wolfsentry_get_timecbs(wolfsentry)->get_time = regression_fake_get_time;
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_route_default_policy_set(WOLFSENTRY_CONTEXT_ARGS_OUT, WOLFSENTRY_ACTION_RES_REJECT));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_insert_limit_event(WOLFSENTRY_CONTEXT_ARGS_OUT, "lc-limit5", 5));
+
+    /* no limit: an accepted CONNECT does not protect an expired route. */
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x01", 32, NULL, WOLFSENTRY_ROUTE_FLAG_GREENLISTED, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_set_purge_time(WOLFSENTRY_CONTEXT_ARGS_OUT, id, regression_fake_now + 10));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x01", WOLFSENTRY_ACTION_RES_CONNECT, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_ACCEPT));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 1);
+    regression_fake_now += long_time;
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_route_stale_purge(WOLFSENTRY_CONTEXT_ARGS_OUT, NULL, NULL));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_FAILURE(ITEM_NOT_FOUND, regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, id, &meta));
+
+    /* no limit: a rejected CONNECT leaves no count, and the purge proceeds. */
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x02", 32, NULL, WOLFSENTRY_ROUTE_FLAG_PENALTYBOXED, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_set_purge_time(WOLFSENTRY_CONTEXT_ARGS_OUT, id, regression_fake_now + 10));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x02", WOLFSENTRY_ACTION_RES_CONNECT, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_REJECT));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 0);
+    regression_fake_now += long_time;
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_route_stale_purge(WOLFSENTRY_CONTEXT_ARGS_OUT, NULL, NULL));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_FAILURE(ITEM_NOT_FOUND, regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, id, &meta));
+
+    /* no limit: delete is immediate, and the next dispatch falls through. */
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x03", 32, NULL, WOLFSENTRY_ROUTE_FLAG_GREENLISTED, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x03", WOLFSENTRY_ACTION_RES_CONNECT, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_ACCEPT));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_SUCCESS(OK, regression_delete(WOLFSENTRY_CONTEXT_ARGS_OUT, id));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x03", WOLFSENTRY_ACTION_RES_NONE, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_ON_TRUE(matched_id == id);
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_FALLTHROUGH | WOLFSENTRY_ACTION_RES_REJECT));
+
+    /* under a limit: a rejected CONNECT leaves no count either. */
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x04", 32, "lc-limit5", WOLFSENTRY_ROUTE_FLAG_PENALTYBOXED, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x04", WOLFSENTRY_ACTION_RES_CONNECT, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_REJECT));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 0);
+
+    /* under a limit, a deleted route with an open connection drains: it admits
+     * no new connection, still passes other traffic, and stops matching
+     * anything once the last connection closes.
+     */
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x06", 32, "lc-limit5", WOLFSENTRY_ROUTE_FLAG_GREENLISTED, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x06", WOLFSENTRY_ACTION_RES_CONNECT, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_ACCEPT));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_SUCCESS(DEFERRED, regression_delete(WOLFSENTRY_CONTEXT_ARGS_OUT, id));
+    regression_fake_now += 10;
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x06", WOLFSENTRY_ACTION_RES_CONNECT, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_ON_TRUE(matched_id == id);
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_REJECT));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 1);
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x06", WOLFSENTRY_ACTION_RES_NONE, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(matched_id == id);
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_ACCEPT));
+    for (by_route_p = 0; by_route_p <= 1; ++by_route_p) {
+        WOLFSENTRY_EXIT_UNLESS_EXPECTED_FAILURE(ITEM_NOT_FOUND, regression_dispatch_direct(WOLFSENTRY_CONTEXT_ARGS_OUT, id, by_route_p, WOLFSENTRY_ACTION_RES_CONNECT, &action_results));
+        WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch_direct(WOLFSENTRY_CONTEXT_ARGS_OUT, id, by_route_p, WOLFSENTRY_ACTION_RES_NONE, &action_results));
+        WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_ACCEPT));
+    }
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 1);
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x06", WOLFSENTRY_ACTION_RES_DISCONNECT, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(matched_id == id);
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 0);
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x06", WOLFSENTRY_ACTION_RES_NONE, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_ON_TRUE(matched_id == id);
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_FALLTHROUGH | WOLFSENTRY_ACTION_RES_REJECT));
+    for (by_route_p = 0; by_route_p <= 1; ++by_route_p)
+        WOLFSENTRY_EXIT_UNLESS_EXPECTED_FAILURE(ITEM_NOT_FOUND, regression_dispatch_direct(WOLFSENTRY_CONTEXT_ARGS_OUT, id, by_route_p, WOLFSENTRY_ACTION_RES_NONE, &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(regression_purge_ok(wolfsentry_route_stale_purge(WOLFSENTRY_CONTEXT_ARGS_OUT, NULL, NULL)));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_FAILURE(ITEM_NOT_FOUND, regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, id, &meta));
+
+    /* a clock reading of zero is a valid time, and the drained route is still reclaimed. */
+    regression_fake_now = 0;
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x07", 32, "lc-limit5", WOLFSENTRY_ROUTE_FLAG_GREENLISTED, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x07", WOLFSENTRY_ACTION_RES_CONNECT, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_ACCEPT));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_SUCCESS(DEFERRED, regression_delete(WOLFSENTRY_CONTEXT_ARGS_OUT, id));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x07", WOLFSENTRY_ACTION_RES_DISCONNECT, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(matched_id == id);
+    WOLFSENTRY_EXIT_ON_FALSE(regression_purge_ok(wolfsentry_route_stale_purge(WOLFSENTRY_CONTEXT_ARGS_OUT, NULL, NULL)));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_FAILURE(ITEM_NOT_FOUND, regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, id, &meta));
+    regression_fake_now = 1000000;
+
+    /* a route that drains while the clock cannot be read is reclaimed by the next purge. */
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x09", 32, "lc-limit5", WOLFSENTRY_ROUTE_FLAG_GREENLISTED, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x09", WOLFSENTRY_ACTION_RES_CONNECT, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_SUCCESS(DEFERRED, regression_delete(WOLFSENTRY_CONTEXT_ARGS_OUT, id));
+    wolfsentry_get_timecbs(wolfsentry)->get_time = regression_failing_get_time;
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x09", WOLFSENTRY_ACTION_RES_DISCONNECT, &matched_id, &action_results));
+    wolfsentry_get_timecbs(wolfsentry)->get_time = regression_fake_get_time;
+    WOLFSENTRY_EXIT_ON_FALSE(matched_id == id);
+    WOLFSENTRY_EXIT_ON_FALSE(regression_purge_ok(wolfsentry_route_stale_purge(WOLFSENTRY_CONTEXT_ARGS_OUT, NULL, NULL)));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_FAILURE(ITEM_NOT_FOUND, regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(wolfsentry->routes->drains_unqueued == 0);
+
+    /* a draining route cannot be made persistent, so it is still reclaimed. */
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x0B", 32, "lc-limit5", WOLFSENTRY_ROUTE_FLAG_GREENLISTED, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x0B", WOLFSENTRY_ACTION_RES_CONNECT, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_SUCCESS(DEFERRED, regression_delete(WOLFSENTRY_CONTEXT_ARGS_OUT, id));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_FAILURE(INCOMPATIBLE_STATE, regression_set_purge_time(WOLFSENTRY_CONTEXT_ARGS_OUT, id, 0));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x0B", WOLFSENTRY_ACTION_RES_DISCONNECT, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(matched_id == id);
+    WOLFSENTRY_EXIT_ON_FALSE(regression_purge_ok(wolfsentry_route_stale_purge(WOLFSENTRY_CONTEXT_ARGS_OUT, NULL, NULL)));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_FAILURE(ITEM_NOT_FOUND, regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, id, &meta));
+
+    /* an unqueued drain on the live table carries over to a clone exchanged in after it. */
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x0C", 32, "lc-limit5", WOLFSENTRY_ROUTE_FLAG_GREENLISTED, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x0C", WOLFSENTRY_ACTION_RES_CONNECT, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_SUCCESS(DEFERRED, regression_delete(WOLFSENTRY_CONTEXT_ARGS_OUT, id));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_context_clone(WOLFSENTRY_CONTEXT_ARGS_OUT, &ctx_clone, WOLFSENTRY_CLONE_FLAG_NONE));
+    wolfsentry_get_timecbs(wolfsentry)->get_time = regression_failing_get_time;
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x0C", WOLFSENTRY_ACTION_RES_DISCONNECT, &matched_id, &action_results));
+    wolfsentry_get_timecbs(wolfsentry)->get_time = regression_fake_get_time;
+    WOLFSENTRY_EXIT_ON_FALSE(matched_id == id);
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_context_exchange(WOLFSENTRY_CONTEXT_ARGS_OUT, ctx_clone));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_context_free(WOLFSENTRY_CONTEXT_ARGS_OUT_EX(&ctx_clone)));
+    wolfsentry_get_timecbs(wolfsentry)->get_time = regression_fake_get_time;
+    WOLFSENTRY_EXIT_ON_FALSE(regression_purge_ok(wolfsentry_route_stale_purge(WOLFSENTRY_CONTEXT_ARGS_OUT, NULL, NULL)));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_FAILURE(ITEM_NOT_FOUND, regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(wolfsentry->routes->drains_unqueued == 0);
+
+    /* purging one route at a time clears the unqueued drains once the last is reclaimed. */
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x0D", 32, "lc-limit5", WOLFSENTRY_ROUTE_FLAG_GREENLISTED, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x0D", WOLFSENTRY_ACTION_RES_CONNECT, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_SUCCESS(DEFERRED, regression_delete(WOLFSENTRY_CONTEXT_ARGS_OUT, id));
+    wolfsentry_get_timecbs(wolfsentry)->get_time = regression_failing_get_time;
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x0D", WOLFSENTRY_ACTION_RES_DISCONNECT, &matched_id, &action_results));
+    wolfsentry_get_timecbs(wolfsentry)->get_time = regression_fake_get_time;
+    WOLFSENTRY_EXIT_ON_FALSE(matched_id == id);
+    drained_id = id;
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x0E", 32, "lc-limit5", WOLFSENTRY_ROUTE_FLAG_GREENLISTED, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x0E", WOLFSENTRY_ACTION_RES_CONNECT, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_SUCCESS(DEFERRED, regression_delete(WOLFSENTRY_CONTEXT_ARGS_OUT, id));
+    wolfsentry_get_timecbs(wolfsentry)->get_time = regression_failing_get_time;
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x0E", WOLFSENTRY_ACTION_RES_DISCONNECT, &matched_id, &action_results));
+    wolfsentry_get_timecbs(wolfsentry)->get_time = regression_fake_get_time;
+    WOLFSENTRY_EXIT_ON_FALSE(matched_id == id);
+    WOLFSENTRY_EXIT_ON_FALSE(wolfsentry->routes->drains_unqueued == 2);
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_context_lock_mutex(WOLFSENTRY_CONTEXT_ARGS_OUT));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_route_stale_purge_one(WOLFSENTRY_CONTEXT_ARGS_OUT, wolfsentry->routes, NULL));
+    WOLFSENTRY_EXIT_ON_FALSE(wolfsentry->routes->drains_unqueued == 2);
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_route_stale_purge_one(WOLFSENTRY_CONTEXT_ARGS_OUT, wolfsentry->routes, NULL));
+    WOLFSENTRY_EXIT_ON_FALSE(wolfsentry->routes->drains_unqueued == 0);
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_context_unlock(WOLFSENTRY_CONTEXT_ARGS_OUT));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_FAILURE(ITEM_NOT_FOUND, regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, drained_id, &meta));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_FAILURE(ITEM_NOT_FOUND, regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, id, &meta));
+
+    /* so does one only the clone exchanged in has. */
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_context_clone(WOLFSENTRY_CONTEXT_ARGS_OUT, &ctx_clone, WOLFSENTRY_CLONE_FLAG_NONE));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_insert(WOLFSENTRY_CONTEXT_ARGS_OUT_EX(ctx_clone), "\x0A\x09\x00\x10", 32, "lc-limit5", WOLFSENTRY_ROUTE_FLAG_GREENLISTED, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT_EX(ctx_clone), "\x0A\x09\x00\x10", WOLFSENTRY_ACTION_RES_CONNECT, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_SUCCESS(DEFERRED, regression_delete(WOLFSENTRY_CONTEXT_ARGS_OUT_EX(ctx_clone), id));
+    wolfsentry_get_timecbs(ctx_clone)->get_time = regression_failing_get_time;
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT_EX(ctx_clone), "\x0A\x09\x00\x10", WOLFSENTRY_ACTION_RES_DISCONNECT, &matched_id, &action_results));
+    wolfsentry_get_timecbs(ctx_clone)->get_time = regression_fake_get_time;
+    WOLFSENTRY_EXIT_ON_FALSE(matched_id == id);
+    WOLFSENTRY_EXIT_ON_FALSE(ctx_clone->routes->drains_unqueued == 1);
+    WOLFSENTRY_EXIT_ON_FALSE(wolfsentry->routes->drains_unqueued == 0);
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_context_exchange(WOLFSENTRY_CONTEXT_ARGS_OUT, ctx_clone));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_context_free(WOLFSENTRY_CONTEXT_ARGS_OUT_EX(&ctx_clone)));
+    wolfsentry_get_timecbs(wolfsentry)->get_time = regression_fake_get_time;
+    WOLFSENTRY_EXIT_ON_FALSE(regression_purge_ok(wolfsentry_route_stale_purge(WOLFSENTRY_CONTEXT_ARGS_OUT, NULL, NULL)));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_FAILURE(ITEM_NOT_FOUND, regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(wolfsentry->routes->drains_unqueued == 0);
+
+    /* and one both sides share stays counted once across repeated exchanges. */
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x15", 32, "lc-limit5", WOLFSENTRY_ROUTE_FLAG_GREENLISTED, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x15", WOLFSENTRY_ACTION_RES_CONNECT, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_SUCCESS(DEFERRED, regression_delete(WOLFSENTRY_CONTEXT_ARGS_OUT, id));
+    wolfsentry_get_timecbs(wolfsentry)->get_time = regression_failing_get_time;
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x15", WOLFSENTRY_ACTION_RES_DISCONNECT, &matched_id, &action_results));
+    wolfsentry_get_timecbs(wolfsentry)->get_time = regression_fake_get_time;
+    WOLFSENTRY_EXIT_ON_FALSE(matched_id == id);
+    WOLFSENTRY_EXIT_ON_FALSE(wolfsentry->routes->drains_unqueued == 1);
+    for (n_exchanges = 0; n_exchanges < 3; ++n_exchanges) {
+        WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_context_clone(WOLFSENTRY_CONTEXT_ARGS_OUT, &ctx_clone, WOLFSENTRY_CLONE_FLAG_NONE));
+        WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_context_exchange(WOLFSENTRY_CONTEXT_ARGS_OUT, ctx_clone));
+        WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_context_free(WOLFSENTRY_CONTEXT_ARGS_OUT_EX(&ctx_clone)));
+        wolfsentry_get_timecbs(wolfsentry)->get_time = regression_fake_get_time;
+        WOLFSENTRY_EXIT_ON_FALSE(wolfsentry->routes->drains_unqueued == 1);
+    }
+    WOLFSENTRY_EXIT_ON_FALSE(regression_purge_ok(wolfsentry_route_stale_purge(WOLFSENTRY_CONTEXT_ARGS_OUT, NULL, NULL)));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_FAILURE(ITEM_NOT_FOUND, regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(wolfsentry->routes->drains_unqueued == 0);
+
+#ifdef WOLFSENTRY_THREADSAFE
+    /* so is one that drains while another thread holds the lock's promotion reservation. */
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x0A", 32, "lc-limit5", WOLFSENTRY_ROUTE_FLAG_GREENLISTED, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x0A", WOLFSENTRY_ACTION_RES_CONNECT, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_SUCCESS(DEFERRED, regression_delete(WOLFSENTRY_CONTEXT_ARGS_OUT, id));
+    disconnect_args.wolfsentry = wolfsentry;
+    disconnect_args.remote_addr = "\x0A\x09\x00\x0A";
+    disconnect_args.ret = WOLFSENTRY_ERROR_ENCODE(INTERNAL_CHECK_FATAL);
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_context_lock_shared_with_reservation_abstimed(WOLFSENTRY_CONTEXT_ARGS_OUT, NULL));
+    WOLFSENTRY_EXIT_ON_FAILURE_PTHREAD(pthread_create(&disconnect_thread, 0 /* attr */, regression_disconnect_routine, (void *)&disconnect_args));
+    WOLFSENTRY_EXIT_ON_FAILURE_PTHREAD(pthread_join(disconnect_thread, NULL));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_context_unlock_and_abandon_reservation(WOLFSENTRY_CONTEXT_ARGS_OUT));
+    WOLFSENTRY_EXIT_ON_FAILURE(disconnect_args.ret);
+    WOLFSENTRY_EXIT_ON_FALSE(regression_purge_ok(wolfsentry_route_stale_purge(WOLFSENTRY_CONTEXT_ARGS_OUT, NULL, NULL)));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_FAILURE(ITEM_NOT_FOUND, regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(wolfsentry->routes->drains_unqueued == 0);
+#endif
+
+    /* a draining route that never sees its DISCONNECT is still purged. */
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x08", 32, "lc-limit5", WOLFSENTRY_ROUTE_FLAG_GREENLISTED, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x08", WOLFSENTRY_ACTION_RES_CONNECT, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_SUCCESS(DEFERRED, regression_delete(WOLFSENTRY_CONTEXT_ARGS_OUT, id));
+    regression_fake_now += long_time;
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_route_stale_purge(WOLFSENTRY_CONTEXT_ARGS_OUT, NULL, NULL));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_FAILURE(ITEM_NOT_FOUND, regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, id, &meta));
+
+    /* reinserting a draining route undeletes it, before or after it drains. */
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x09", 32, "lc-limit5", WOLFSENTRY_ROUTE_FLAG_GREENLISTED, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x09", WOLFSENTRY_ACTION_RES_CONNECT, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_SUCCESS(DEFERRED, regression_delete(WOLFSENTRY_CONTEXT_ARGS_OUT, id));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_SUCCESS(ALREADY_OK, regression_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x09", 32, "lc-limit5", WOLFSENTRY_ROUTE_FLAG_GREENLISTED, &matched_id));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x09", WOLFSENTRY_ACTION_RES_CONNECT, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(matched_id == id);
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_ACCEPT));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 2);
+
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x0A", 32, "lc-limit5", WOLFSENTRY_ROUTE_FLAG_GREENLISTED, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x0A", WOLFSENTRY_ACTION_RES_CONNECT, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_SUCCESS(DEFERRED, regression_delete(WOLFSENTRY_CONTEXT_ARGS_OUT, id));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x0A", WOLFSENTRY_ACTION_RES_DISCONNECT, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_SUCCESS(ALREADY_OK, regression_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x0A", 32, "lc-limit5", WOLFSENTRY_ROUTE_FLAG_GREENLISTED, &matched_id));
+    WOLFSENTRY_EXIT_ON_FALSE(regression_purge_ok(wolfsentry_route_stale_purge(WOLFSENTRY_CONTEXT_ARGS_OUT, NULL, NULL)));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x0A", WOLFSENTRY_ACTION_RES_CONNECT, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(matched_id == id);
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_ACCEPT));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 1);
+
+    /* a DISCONNECT reported with a CONNECT releases a slot first, so the pair stays balanced at the limit. */
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_insert_limit_event(WOLFSENTRY_CONTEXT_ARGS_OUT, "lc-limit1", 1));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x13", 32, "lc-limit1", WOLFSENTRY_ROUTE_FLAG_GREENLISTED, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x13", WOLFSENTRY_ACTION_RES_CONNECT, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_ACCEPT));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x13", WOLFSENTRY_ACTION_RES_CONNECT | WOLFSENTRY_ACTION_RES_DISCONNECT, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(matched_id == id);
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_ACCEPT));
+    WOLFSENTRY_EXIT_ON_TRUE(WOLFSENTRY_MASKIN_BITS(action_results, WOLFSENTRY_ACTION_RES_REJECT));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 1);
+
+    /* a draining route takes a DISCONNECT reported with a CONNECT, by lookup or directly, and refuses the CONNECT. */
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x14", 32, "lc-limit5", WOLFSENTRY_ROUTE_FLAG_GREENLISTED, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x14", WOLFSENTRY_ACTION_RES_CONNECT, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x14", WOLFSENTRY_ACTION_RES_CONNECT, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_SUCCESS(DEFERRED, regression_delete(WOLFSENTRY_CONTEXT_ARGS_OUT, id));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x14", WOLFSENTRY_ACTION_RES_CONNECT | WOLFSENTRY_ACTION_RES_DISCONNECT, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(matched_id == id);
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_REJECT));
+    WOLFSENTRY_EXIT_ON_TRUE(WOLFSENTRY_MASKIN_BITS(action_results, WOLFSENTRY_ACTION_RES_ACCEPT));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 1);
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch_direct(WOLFSENTRY_CONTEXT_ARGS_OUT, id, 0 /* by_route_p */, WOLFSENTRY_ACTION_RES_CONNECT | WOLFSENTRY_ACTION_RES_DISCONNECT, &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_REJECT));
+    WOLFSENTRY_EXIT_ON_TRUE(WOLFSENTRY_MASKIN_BITS(action_results, WOLFSENTRY_ACTION_RES_ACCEPT));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 0);
+    WOLFSENTRY_EXIT_ON_FALSE(regression_purge_ok(wolfsentry_route_stale_purge(WOLFSENTRY_CONTEXT_ARGS_OUT, NULL, NULL)));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_FAILURE(ITEM_NOT_FOUND, regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, id, &meta));
+
+    /* a draining route refuses a CONNECT its event config or a match action adds after lookup. */
+    memset(&adds_config, 0, sizeof adds_config);
+    adds_config.route_private_data_size = PRIVATE_DATA_SIZE;
+    adds_config.route_private_data_alignment = PRIVATE_DATA_ALIGNMENT;
+    adds_config.max_connection_count = 5;
+    adds_config.action_res_bits_to_add = WOLFSENTRY_ACTION_RES_CONNECT;
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "lc-adds-connect", -1, 10, &adds_config, WOLFSENTRY_EVENT_FLAG_NONE, NULL /* id */));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_insert_limit_event(WOLFSENTRY_CONTEXT_ARGS_OUT, "lc-match-connect", 5));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_action_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "add-connect", WOLFSENTRY_LENGTH_NULL_TERMINATED, WOLFSENTRY_ACTION_FLAG_NONE, regression_add_connect_action, NULL /* handler_context */, &matched_id));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_action_append(WOLFSENTRY_CONTEXT_ARGS_OUT, "lc-match-connect", -1, WOLFSENTRY_ACTION_TYPE_MATCH, "add-connect", -1));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x11", 32, "lc-adds-connect", WOLFSENTRY_ROUTE_FLAG_GREENLISTED, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x12", 32, "lc-match-connect", WOLFSENTRY_ROUTE_FLAG_GREENLISTED, &drained_id));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x11", WOLFSENTRY_ACTION_RES_NONE, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_ACCEPT));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x12", WOLFSENTRY_ACTION_RES_NONE, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_ACCEPT));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_SUCCESS(DEFERRED, regression_delete(WOLFSENTRY_CONTEXT_ARGS_OUT, id));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_SUCCESS(DEFERRED, regression_delete(WOLFSENTRY_CONTEXT_ARGS_OUT, drained_id));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x11", WOLFSENTRY_ACTION_RES_NONE, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(matched_id == id);
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_REJECT));
+    WOLFSENTRY_EXIT_ON_TRUE(WOLFSENTRY_MASKIN_BITS(action_results, WOLFSENTRY_ACTION_RES_ACCEPT));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 1);
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x12", WOLFSENTRY_ACTION_RES_NONE, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(matched_id == drained_id);
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_REJECT));
+    WOLFSENTRY_EXIT_ON_TRUE(WOLFSENTRY_MASKIN_BITS(action_results, WOLFSENTRY_ACTION_RES_ACCEPT));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, drained_id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 1);
+
+    /* flushing the table leaves no unqueued drain counted. */
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x0F", 32, "lc-limit5", WOLFSENTRY_ROUTE_FLAG_GREENLISTED, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x0F", WOLFSENTRY_ACTION_RES_CONNECT, &matched_id, &action_results));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_SUCCESS(DEFERRED, regression_delete(WOLFSENTRY_CONTEXT_ARGS_OUT, id));
+    wolfsentry_get_timecbs(wolfsentry)->get_time = regression_failing_get_time;
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch(WOLFSENTRY_CONTEXT_ARGS_OUT, "\x0A\x09\x00\x0F", WOLFSENTRY_ACTION_RES_DISCONNECT, &matched_id, &action_results));
+    wolfsentry_get_timecbs(wolfsentry)->get_time = regression_fake_get_time;
+    WOLFSENTRY_EXIT_ON_FALSE(matched_id == id);
+    WOLFSENTRY_EXIT_ON_FALSE(wolfsentry->routes->drains_unqueued == 1);
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_route_flush_table(WOLFSENTRY_CONTEXT_ARGS_OUT, wolfsentry->routes, &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(wolfsentry->routes->drains_unqueued == 0);
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_FAILURE(ITEM_NOT_FOUND, regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, id, &meta));
+
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_shutdown(WOLFSENTRY_CONTEXT_ARGS_OUT_EX(&wolfsentry)));
+    WOLFSENTRY_EXIT_ON_FAILURE(WOLFSENTRY_THREAD_TAILER(WOLFSENTRY_THREAD_FLAG_NONE));
+    WOLFSENTRY_RETURN_OK;
+}
+
 static int test_dynamic_rules_regressions(void) {
 #ifdef WOLFSENTRY_ADDR_BITMASK_MATCHING
     WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_ERROR_CODE_IS(test_regression_bitmask_match_specificity(), OK));
@@ -8636,6 +9111,7 @@ static int test_dynamic_rules_regressions(void) {
     WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_ERROR_CODE_IS(test_regression_bounded_purge_progress(), OK));
     WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_ERROR_CODE_IS(test_regression_purge_idle_edges(), OK));
     WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_ERROR_CODE_IS(test_regression_purge_zombie(), OK));
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_ERROR_CODE_IS(test_regression_route_lifecycle(), OK));
     WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_ERROR_CODE_IS(test_regression_prefix_specificity(), OK));
     WOLFSENTRY_RETURN_OK;
 }
@@ -9003,10 +9479,1419 @@ static wolfsentry_errcode_t test_dynamic_ephemeral_route_exports(
     WOLFSENTRY_ERROR_RERETURN(ret);
 }
 
+static wolfsentry_ent_id_t regression_doomed_route_id = WOLFSENTRY_ENT_ID_NONE;
+
+/* an insert records the new route; a decision deletes it, else the matched route, and refuses. */
+static wolfsentry_errcode_t regression_delete_mid_dispatch_action(
+    WOLFSENTRY_CONTEXT_ARGS_IN,
+    const struct wolfsentry_action *action,
+    void *handler_context,
+    void *caller_arg,
+    const struct wolfsentry_event *event,
+    wolfsentry_action_type_t action_type,
+    const struct wolfsentry_route *target_route,
+    struct wolfsentry_route_table *route_table,
+    struct wolfsentry_route *rule_route,
+    wolfsentry_action_res_t *action_results)
+{
+    wolfsentry_ent_id_t doomed_id = regression_doomed_route_id;
+    wolfsentry_action_res_t delete_results;
+
+    (void)action;
+    (void)handler_context;
+    (void)caller_arg;
+    (void)event;
+    (void)target_route;
+    (void)route_table;
+
+    if (action_type == WOLFSENTRY_ACTION_TYPE_INSERT) {
+        regression_doomed_route_id = wolfsentry_get_object_id(rule_route);
+        WOLFSENTRY_RETURN_OK;
+    }
+    if (doomed_id == WOLFSENTRY_ENT_ID_NONE)
+        doomed_id = wolfsentry_get_object_id(rule_route);
+    regression_doomed_route_id = WOLFSENTRY_ENT_ID_NONE;
+    WOLFSENTRY_SET_BITS(*action_results, WOLFSENTRY_ACTION_RES_REJECT);
+    WOLFSENTRY_ERROR_RERETURN(wolfsentry_route_delete_by_id(WOLFSENTRY_CONTEXT_ARGS_OUT, NULL /* caller_arg */, doomed_id, NULL /* trigger_label */, 0, &delete_results));
+}
+
+/* a refused CONNECT whose decision action deleted the counted route, with no
+ * limit in force, must not touch the route after it is gone. */
+static int test_delete_route_mid_dispatch(void) {
+    struct wolfsentry_context *wolfsentry;
+    struct wolfsentry_eventconfig limit_config;
+    struct wolfsentry_route_metadata_exports meta;
+    wolfsentry_ent_id_t victim_id, generator_id;
+    struct {
+        struct wolfsentry_sockaddr sa;
+        byte addr_buf[4];
+    } remote, local;
+    wolfsentry_route_flags_t rule_flags = WOLFSENTRY_ROUTE_FLAG_DIRECTION_IN;
+    wolfsentry_route_flags_t dispatch_flags = WOLFSENTRY_ROUTE_FLAG_DIRECTION_IN;
+    wolfsentry_route_flags_t inexact_matches;
+    wolfsentry_action_res_t action_results;
+    wolfsentry_ent_id_t id;
+    int by_route_p;
+
+    WOLFSENTRY_THREAD_HEADER_CHECKED(WOLFSENTRY_THREAD_FLAG_NONE);
+
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_init_ex(
+            wolfsentry_build_settings,
+            WOLFSENTRY_CONTEXT_ARGS_OUT_EX(WOLFSENTRY_TEST_HPI),
+            NULL /* config */,
+            &wolfsentry,
+            WOLFSENTRY_INIT_FLAG_NONE));
+
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_route_default_policy_set(WOLFSENTRY_CONTEXT_ARGS_OUT, WOLFSENTRY_ACTION_RES_ACCEPT));
+
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_action_insert(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            "delete-mid-dispatch",
+            WOLFSENTRY_LENGTH_NULL_TERMINATED,
+            WOLFSENTRY_ACTION_FLAG_NONE,
+            regression_delete_mid_dispatch_action,
+            NULL /* handler_context */,
+            &id));
+
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "mid_dispatch_victim", -1, 10, NULL /* config */, WOLFSENTRY_EVENT_FLAG_NONE, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_action_append(WOLFSENTRY_CONTEXT_ARGS_OUT, "mid_dispatch_victim", -1, WOLFSENTRY_ACTION_TYPE_DECISION, "delete-mid-dispatch", -1));
+
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_eventconfig_init(wolfsentry, &limit_config));
+    limit_config.max_connection_count = 1;
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "mid_dispatch_limited", -1, 10, &limit_config, WOLFSENTRY_EVENT_FLAG_NONE, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_action_append(WOLFSENTRY_CONTEXT_ARGS_OUT, "mid_dispatch_limited", -1, WOLFSENTRY_ACTION_TYPE_DECISION, "delete-mid-dispatch", -1));
+
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "mid_dispatch_tracked", -1, 10, NULL /* config */, WOLFSENTRY_EVENT_FLAG_NONE, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_action_append(WOLFSENTRY_CONTEXT_ARGS_OUT, "mid_dispatch_tracked", -1, WOLFSENTRY_ACTION_TYPE_INSERT, "delete-mid-dispatch", -1));
+
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "mid_dispatch_generator", -1, 10, NULL /* config */, WOLFSENTRY_EVENT_FLAG_NONE, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_action_append(WOLFSENTRY_CONTEXT_ARGS_OUT, "mid_dispatch_generator", -1, WOLFSENTRY_ACTION_TYPE_MATCH, WOLFSENTRY_BUILTIN_LABEL_PREFIX "track-peer-v1", -1));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_action_append(WOLFSENTRY_CONTEXT_ARGS_OUT, "mid_dispatch_generator", -1, WOLFSENTRY_ACTION_TYPE_DECISION, "delete-mid-dispatch", -1));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_set_aux_event(WOLFSENTRY_CONTEXT_ARGS_OUT, "mid_dispatch_generator", -1, "mid_dispatch_tracked", -1));
+
+    remote.sa.sa_family = local.sa.sa_family = AF_INET;
+    remote.sa.sa_proto = local.sa.sa_proto = IPPROTO_TCP;
+    remote.sa.addr_len = local.sa.addr_len = sizeof remote.addr_buf * BITS_PER_BYTE;
+    remote.sa.interface = local.sa.interface = 1;
+    remote.sa.sa_port = 5555;
+    local.sa.sa_port = 80;
+    memcpy(remote.sa.addr, "\12\0\11\1", sizeof remote.addr_buf);
+    memcpy(local.sa.addr, "\377\376\375\374", sizeof local.addr_buf);
+
+    /* by lookup, then by ID, then by route pointer: each dispatch deletes the route it matched. */
+    for (by_route_p = -1; by_route_p <= 1; ++by_route_p) {
+        WOLFSENTRY_EXIT_ON_FAILURE(
+            wolfsentry_route_insert(
+                WOLFSENTRY_CONTEXT_ARGS_OUT,
+                NULL /* caller_arg */,
+                &remote.sa,
+                &local.sa,
+                rule_flags,
+                "mid_dispatch_victim",
+                -1,
+                &victim_id,
+                &action_results));
+        if (by_route_p < 0) {
+            action_results = WOLFSENTRY_ACTION_RES_CONNECT;
+            WOLFSENTRY_EXIT_ON_FAILURE(
+                wolfsentry_route_event_dispatch_with_inited_result(
+                    WOLFSENTRY_CONTEXT_ARGS_OUT,
+                    &remote.sa,
+                    &local.sa,
+                    dispatch_flags,
+                    NULL /* event_label */,
+                    0 /* event_label_len */,
+                    NULL /* caller_arg */,
+                    &id,
+                    &inexact_matches,
+                    &action_results));
+        } else {
+            WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch_direct(WOLFSENTRY_CONTEXT_ARGS_OUT, victim_id, by_route_p, WOLFSENTRY_ACTION_RES_CONNECT, &action_results));
+        }
+        WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_REJECT));
+        WOLFSENTRY_EXIT_UNLESS_EXPECTED_FAILURE(ITEM_NOT_FOUND, regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, victim_id, &meta));
+    }
+
+    /* under a limit the delete is deferred by the counted CONNECT; its rollback finishes the drain. */
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_insert(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            NULL /* caller_arg */,
+            &remote.sa,
+            &local.sa,
+            rule_flags,
+            "mid_dispatch_limited",
+            -1,
+            &victim_id,
+            &action_results));
+    action_results = WOLFSENTRY_ACTION_RES_CONNECT;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_REJECT));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, victim_id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 0);
+    WOLFSENTRY_EXIT_ON_FALSE(regression_purge_ok(wolfsentry_route_stale_purge(WOLFSENTRY_CONTEXT_ARGS_OUT, NULL, NULL)));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_FAILURE(ITEM_NOT_FOUND, regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, victim_id, &meta));
+
+    /* the route a track-peer CONNECT is counted on late, after its insert. */
+    WOLFSENTRY_SET_BITS(rule_flags, WOLFSENTRY_ROUTE_FLAG_SA_REMOTE_ADDR_WILDCARD | WOLFSENTRY_ROUTE_FLAG_SA_REMOTE_PORT_WILDCARD);
+    local.sa.sa_port = 81;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_insert(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            NULL /* caller_arg */,
+            &remote.sa,
+            &local.sa,
+            rule_flags,
+            "mid_dispatch_generator",
+            -1,
+            &generator_id,
+            &action_results));
+    action_results = WOLFSENTRY_ACTION_RES_CONNECT;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_INSERTED | WOLFSENTRY_ACTION_RES_REJECT));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, generator_id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 0);
+    action_results = WOLFSENTRY_ACTION_RES_NONE;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(id == generator_id);
+
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_shutdown(WOLFSENTRY_CONTEXT_ARGS_OUT_EX(&wolfsentry)));
+
+    WOLFSENTRY_EXIT_ON_FAILURE(WOLFSENTRY_THREAD_TAILER(WOLFSENTRY_THREAD_FLAG_NONE));
+
+    WOLFSENTRY_RETURN_OK;
+}
+
+/* a decision that swaps the verdict: accepts what was refused, refuses what was accepted. */
+static wolfsentry_errcode_t regression_flip_verdict_action(
+    WOLFSENTRY_CONTEXT_ARGS_IN,
+    const struct wolfsentry_action *action,
+    void *handler_context,
+    void *caller_arg,
+    const struct wolfsentry_event *event,
+    wolfsentry_action_type_t action_type,
+    const struct wolfsentry_route *target_route,
+    struct wolfsentry_route_table *route_table,
+    struct wolfsentry_route *rule_route,
+    wolfsentry_action_res_t *action_results)
+{
+    WOLFSENTRY_CONTEXT_ARGS_NOT_USED;
+    (void)action;
+    (void)handler_context;
+    (void)caller_arg;
+    (void)event;
+    (void)action_type;
+    (void)target_route;
+    (void)route_table;
+    (void)rule_route;
+
+    if (WOLFSENTRY_MASKIN_BITS(*action_results, WOLFSENTRY_ACTION_RES_REJECT)) {
+        WOLFSENTRY_CLEAR_BITS(*action_results, WOLFSENTRY_ACTION_RES_REJECT);
+        WOLFSENTRY_SET_BITS(*action_results, WOLFSENTRY_ACTION_RES_ACCEPT);
+    } else {
+        WOLFSENTRY_CLEAR_BITS(*action_results, WOLFSENTRY_ACTION_RES_ACCEPT);
+        WOLFSENTRY_SET_BITS(*action_results, WOLFSENTRY_ACTION_RES_REJECT);
+    }
+    WOLFSENTRY_RETURN_OK;
+}
+
+static byte regression_elsewhere_octet = 0;
+
+/* inserts a route for some other peer, as an application action might, and reports it. */
+static wolfsentry_errcode_t regression_insert_elsewhere_action(
+    WOLFSENTRY_CONTEXT_ARGS_IN,
+    const struct wolfsentry_action *action,
+    void *handler_context,
+    void *caller_arg,
+    const struct wolfsentry_event *event,
+    wolfsentry_action_type_t action_type,
+    const struct wolfsentry_route *target_route,
+    struct wolfsentry_route_table *route_table,
+    struct wolfsentry_route *rule_route,
+    wolfsentry_action_res_t *action_results)
+{
+    struct {
+        struct wolfsentry_sockaddr sa;
+        byte addr_buf[4];
+    } remote, local;
+    byte remote_addr[4] = { 10, 0, 13, 0 };
+    wolfsentry_action_res_t insert_results;
+    wolfsentry_errcode_t ret;
+
+    (void)action;
+    (void)handler_context;
+    (void)caller_arg;
+    (void)event;
+    (void)action_type;
+    (void)target_route;
+    (void)route_table;
+    (void)rule_route;
+
+    memset(&remote, 0, sizeof remote);
+    memset(&local, 0, sizeof local);
+    remote.sa.sa_family = local.sa.sa_family = AF_INET;
+    remote.sa.sa_proto = local.sa.sa_proto = IPPROTO_TCP;
+    remote.sa.addr_len = sizeof remote.addr_buf * BITS_PER_BYTE;
+    remote_addr[3] = ++regression_elsewhere_octet;
+    memcpy(remote.sa.addr, remote_addr, sizeof remote_addr);
+    ret = wolfsentry_route_insert(
+        WOLFSENTRY_CONTEXT_ARGS_OUT,
+        NULL /* caller_arg */,
+        &remote.sa,
+        &local.sa,
+        WOLFSENTRY_ROUTE_FLAG_DIRECTION_IN |
+        WOLFSENTRY_ROUTE_FLAG_SA_LOCAL_ADDR_WILDCARD |
+        WOLFSENTRY_ROUTE_FLAG_SA_LOCAL_PORT_WILDCARD |
+        WOLFSENTRY_ROUTE_FLAG_SA_REMOTE_PORT_WILDCARD,
+        NULL /* event_label */,
+        0 /* event_label_len */,
+        NULL /* id */,
+        &insert_results);
+    WOLFSENTRY_RERETURN_IF_ERROR(ret);
+    *action_results |= insert_results;
+    WOLFSENTRY_RETURN_OK;
+}
+
+/* inserts a route for some other peer, but only on a DISCONNECT. */
+static wolfsentry_errcode_t regression_insert_on_disconnect_action(
+    WOLFSENTRY_CONTEXT_ARGS_IN,
+    const struct wolfsentry_action *action,
+    void *handler_context,
+    void *caller_arg,
+    const struct wolfsentry_event *event,
+    wolfsentry_action_type_t action_type,
+    const struct wolfsentry_route *target_route,
+    struct wolfsentry_route_table *route_table,
+    struct wolfsentry_route *rule_route,
+    wolfsentry_action_res_t *action_results)
+{
+    if (! (*action_results & WOLFSENTRY_ACTION_RES_DISCONNECT))
+        WOLFSENTRY_RETURN_OK;
+    WOLFSENTRY_ERROR_RERETURN(regression_insert_elsewhere_action(WOLFSENTRY_CONTEXT_ARGS_OUT, action, handler_context, caller_arg, event, action_type, target_route, route_table, rule_route, action_results));
+}
+
+static wolfsentry_ent_id_t regression_late_target_id = WOLFSENTRY_ENT_ID_NONE;
+
+/* after %track-peer-v1 runs: adds DEROGATORY, drops COMMENDABLE, and records the target's ID. */
+static wolfsentry_errcode_t regression_late_results_action(
+    WOLFSENTRY_CONTEXT_ARGS_IN,
+    const struct wolfsentry_action *action,
+    void *handler_context,
+    void *caller_arg,
+    const struct wolfsentry_event *event,
+    wolfsentry_action_type_t action_type,
+    const struct wolfsentry_route *target_route,
+    struct wolfsentry_route_table *route_table,
+    struct wolfsentry_route *rule_route,
+    wolfsentry_action_res_t *action_results)
+{
+    WOLFSENTRY_CONTEXT_ARGS_NOT_USED;
+    (void)action;
+    (void)handler_context;
+    (void)caller_arg;
+    (void)event;
+    (void)action_type;
+    (void)route_table;
+    (void)rule_route;
+    WOLFSENTRY_SET_BITS(*action_results, WOLFSENTRY_ACTION_RES_DEROGATORY);
+    WOLFSENTRY_CLEAR_BITS(*action_results, WOLFSENTRY_ACTION_RES_COMMENDABLE);
+    regression_late_target_id = wolfsentry_get_object_id(target_route);
+    WOLFSENTRY_RETURN_OK;
+}
+
+/* a post action that widens the dispatch target, as dynamic blocking does. */
+static wolfsentry_errcode_t regression_widen_target_action(
+    WOLFSENTRY_CONTEXT_ARGS_IN,
+    const struct wolfsentry_action *action,
+    void *handler_context,
+    void *caller_arg,
+    const struct wolfsentry_event *event,
+    wolfsentry_action_type_t action_type,
+    const struct wolfsentry_route *target_route,
+    struct wolfsentry_route_table *route_table,
+    struct wolfsentry_route *rule_route,
+    wolfsentry_action_res_t *action_results)
+{
+    WOLFSENTRY_CONTEXT_ARGS_NOT_USED;
+    (void)action;
+    (void)handler_context;
+    (void)caller_arg;
+    (void)event;
+    (void)action_type;
+    (void)route_table;
+    (void)rule_route;
+    (void)action_results;
+    WOLFSENTRY_ERROR_RERETURN(wolfsentry_route_set_wildcard((struct wolfsentry_route *)target_route, WOLFSENTRY_ROUTE_FLAG_SA_REMOTE_PORT_WILDCARD));
+}
+
+static wolfsentry_ent_id_t regression_tracked_doomed_id = WOLFSENTRY_ENT_ID_NONE;
+
+/* an insert records the peer's new route; a match action after it deletes it and accepts. */
+static wolfsentry_errcode_t regression_delete_tracked_action(
+    WOLFSENTRY_CONTEXT_ARGS_IN,
+    const struct wolfsentry_action *action,
+    void *handler_context,
+    void *caller_arg,
+    const struct wolfsentry_event *event,
+    wolfsentry_action_type_t action_type,
+    const struct wolfsentry_route *target_route,
+    struct wolfsentry_route_table *route_table,
+    struct wolfsentry_route *rule_route,
+    wolfsentry_action_res_t *action_results)
+{
+    wolfsentry_ent_id_t doomed_id = regression_tracked_doomed_id;
+    wolfsentry_action_res_t delete_results;
+
+    (void)action;
+    (void)handler_context;
+    (void)caller_arg;
+    (void)event;
+    (void)target_route;
+    (void)route_table;
+
+    if (action_type == WOLFSENTRY_ACTION_TYPE_INSERT) {
+        regression_tracked_doomed_id = wolfsentry_get_object_id(rule_route);
+        WOLFSENTRY_RETURN_OK;
+    }
+    if (doomed_id == WOLFSENTRY_ENT_ID_NONE)
+        WOLFSENTRY_RETURN_OK;
+    regression_tracked_doomed_id = WOLFSENTRY_ENT_ID_NONE;
+    WOLFSENTRY_CLEAR_BITS(*action_results, WOLFSENTRY_ACTION_RES_REJECT);
+    WOLFSENTRY_SET_BITS(*action_results, WOLFSENTRY_ACTION_RES_ACCEPT);
+    WOLFSENTRY_ERROR_RERETURN(wolfsentry_route_delete_by_id(WOLFSENTRY_CONTEXT_ARGS_OUT, NULL /* caller_arg */, doomed_id, NULL /* trigger_label */, 0, &delete_results));
+}
+
+static int test_track_peer_verdict_accounting(void) {
+    struct wolfsentry_context *wolfsentry;
+    struct wolfsentry_eventconfig tracked_config;
+    struct wolfsentry_route_metadata_exports meta;
+    wolfsentry_ent_id_t rejecting_id, accepting_id, tracked_id, limited_id, elsewhere_id, filtering_id, rekeying_id, dooming_id, mixed_id, late_id, twice_id, wide_id, inserting_id;
+    struct wolfsentry_eventconfig limited_config;
+    struct {
+        struct wolfsentry_sockaddr sa;
+        byte addr_buf[4];
+    } remote, local;
+    wolfsentry_route_flags_t rule_flags =
+        WOLFSENTRY_ROUTE_FLAG_DIRECTION_IN |
+        WOLFSENTRY_ROUTE_FLAG_SA_REMOTE_ADDR_WILDCARD |
+        WOLFSENTRY_ROUTE_FLAG_SA_REMOTE_PORT_WILDCARD;
+    wolfsentry_route_flags_t dispatch_flags = WOLFSENTRY_ROUTE_FLAG_DIRECTION_IN;
+    wolfsentry_route_flags_t inexact_matches;
+    wolfsentry_action_res_t action_results;
+    wolfsentry_ent_id_t id;
+    int n_disconnects;
+    struct wolfsentry_route *tracked_route;
+    wolfsentry_refcount_t saved_refcount;
+
+    WOLFSENTRY_THREAD_HEADER_CHECKED(WOLFSENTRY_THREAD_FLAG_NONE);
+
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_init_ex(
+            wolfsentry_build_settings,
+            WOLFSENTRY_CONTEXT_ARGS_OUT_EX(WOLFSENTRY_TEST_HPI),
+            NULL /* config */,
+            &wolfsentry,
+            WOLFSENTRY_INIT_FLAG_NONE));
+
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_route_default_policy_set(WOLFSENTRY_CONTEXT_ARGS_OUT, WOLFSENTRY_ACTION_RES_ACCEPT));
+
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_action_insert(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            "flip-verdict",
+            WOLFSENTRY_LENGTH_NULL_TERMINATED,
+            WOLFSENTRY_ACTION_FLAG_NONE,
+            regression_flip_verdict_action,
+            NULL /* handler_context */,
+            &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_action_insert(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            "insert-elsewhere",
+            WOLFSENTRY_LENGTH_NULL_TERMINATED,
+            WOLFSENTRY_ACTION_FLAG_NONE,
+            regression_insert_elsewhere_action,
+            NULL /* handler_context */,
+            &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_action_insert(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            "insert-on-disconnect",
+            WOLFSENTRY_LENGTH_NULL_TERMINATED,
+            WOLFSENTRY_ACTION_FLAG_NONE,
+            regression_insert_on_disconnect_action,
+            NULL /* handler_context */,
+            &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_action_insert(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            "delete-tracked",
+            WOLFSENTRY_LENGTH_NULL_TERMINATED,
+            WOLFSENTRY_ACTION_FLAG_NONE,
+            regression_delete_tracked_action,
+            NULL /* handler_context */,
+            &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_action_insert(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            "late-results",
+            WOLFSENTRY_LENGTH_NULL_TERMINATED,
+            WOLFSENTRY_ACTION_FLAG_NONE,
+            regression_late_results_action,
+            NULL /* handler_context */,
+            &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_action_insert(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            "widen-target",
+            WOLFSENTRY_LENGTH_NULL_TERMINATED,
+            WOLFSENTRY_ACTION_FLAG_NONE,
+            regression_widen_target_action,
+            NULL /* handler_context */,
+            &id));
+
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_eventconfig_init(wolfsentry, &tracked_config));
+    tracked_config.max_connection_count = 3;
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_tracked", -1, 10, &tracked_config, WOLFSENTRY_EVENT_FLAG_NONE, &id));
+
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_generator", -1, 10, NULL /* config */, WOLFSENTRY_EVENT_FLAG_NONE, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_action_append(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_generator", -1, WOLFSENTRY_ACTION_TYPE_MATCH, WOLFSENTRY_BUILTIN_LABEL_PREFIX "track-peer-v1", -1));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_action_append(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_generator", -1, WOLFSENTRY_ACTION_TYPE_DECISION, "flip-verdict", -1));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_set_aux_event(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_generator", -1, "verdict_tracked", -1));
+
+    remote.sa.sa_family = local.sa.sa_family = AF_INET;
+    remote.sa.sa_proto = local.sa.sa_proto = IPPROTO_TCP;
+    remote.sa.addr_len = local.sa.addr_len = sizeof remote.addr_buf * BITS_PER_BYTE;
+    remote.sa.interface = local.sa.interface = 1;
+    remote.sa.sa_port = 5555;
+    memcpy(remote.sa.addr, "\12\0\14\1", sizeof remote.addr_buf);
+    memcpy(local.sa.addr, "\377\376\375\374", sizeof local.addr_buf);
+
+    local.sa.sa_port = 90;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_insert(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            NULL /* caller_arg */,
+            &remote.sa,
+            &local.sa,
+            rule_flags | WOLFSENTRY_ROUTE_FLAG_PENALTYBOXED,
+            "verdict_generator",
+            -1,
+            &rejecting_id,
+            &action_results));
+    local.sa.sa_port = 91;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_insert(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            NULL /* caller_arg */,
+            &remote.sa,
+            &local.sa,
+            rule_flags | WOLFSENTRY_ROUTE_FLAG_GREENLISTED,
+            "verdict_generator",
+            -1,
+            &accepting_id,
+            &action_results));
+
+    /* a refusal a decision action overturns still counts the connection on the peer's new route. */
+    local.sa.sa_port = 90;
+    action_results = WOLFSENTRY_ACTION_RES_CONNECT;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_INSERTED | WOLFSENTRY_ACTION_RES_ACCEPT));
+    WOLFSENTRY_EXIT_ON_TRUE(WOLFSENTRY_MASKIN_BITS(action_results, WOLFSENTRY_ACTION_RES_REJECT));
+    action_results = WOLFSENTRY_ACTION_RES_NONE;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    tracked_id = id;
+    WOLFSENTRY_EXIT_ON_TRUE(tracked_id == rejecting_id);
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, tracked_id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 1);
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, rejecting_id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 0);
+
+    /* a reconnect to the draining route is counted there, and its derogatory result on the matched route. */
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_SUCCESS(DEFERRED, regression_delete(WOLFSENTRY_CONTEXT_ARGS_OUT, tracked_id));
+    action_results = WOLFSENTRY_ACTION_RES_CONNECT | WOLFSENTRY_ACTION_RES_DEROGATORY;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_ACCEPT));
+    WOLFSENTRY_EXIT_ON_TRUE(WOLFSENTRY_MASKIN_BITS(action_results, WOLFSENTRY_ACTION_RES_INSERTED));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, tracked_id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE((meta.connection_count == 2) && (meta.derogatory_count == 0));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, rejecting_id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.derogatory_count == 1);
+
+    /* a reconnect the draining route cannot hold stays refused against the decision action. */
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_context_lock_mutex(WOLFSENTRY_CONTEXT_ARGS_OUT));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_table_ent_get_by_id(WOLFSENTRY_CONTEXT_ARGS_OUT, tracked_id, (struct wolfsentry_table_ent_header **)&tracked_route));
+    saved_refcount = WOLFSENTRY_ATOMIC_LOAD(tracked_route->header.refcount);
+    WOLFSENTRY_ATOMIC_STORE(tracked_route->header.refcount, (wolfsentry_refcount_t)MAX_UINT_OF(tracked_route->header.refcount));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_context_unlock(WOLFSENTRY_CONTEXT_ARGS_OUT));
+    action_results = WOLFSENTRY_ACTION_RES_CONNECT;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_REJECT | WOLFSENTRY_ACTION_RES_ERROR));
+    WOLFSENTRY_EXIT_ON_TRUE(WOLFSENTRY_MASKIN_BITS(action_results, WOLFSENTRY_ACTION_RES_ACCEPT));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_context_lock_mutex(WOLFSENTRY_CONTEXT_ARGS_OUT));
+    WOLFSENTRY_ATOMIC_STORE(tracked_route->header.refcount, saved_refcount);
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_context_unlock(WOLFSENTRY_CONTEXT_ARGS_OUT));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, tracked_id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 2);
+    action_results = WOLFSENTRY_ACTION_RES_CONNECT | WOLFSENTRY_ACTION_RES_COMMENDABLE;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_ACCEPT));
+    WOLFSENTRY_EXIT_ON_TRUE(WOLFSENTRY_MASKIN_BITS(action_results, WOLFSENTRY_ACTION_RES_INSERTED));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, tracked_id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE((meta.connection_count == 3) && (meta.commendable_count == 0));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, rejecting_id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE((meta.connection_count == 0) && (meta.commendable_count == 1));
+
+    /* at the draining route's limit the refusal stands against the decision action,
+     * and its commendable result goes uncounted, as with any refused connection. */
+    action_results = WOLFSENTRY_ACTION_RES_CONNECT | WOLFSENTRY_ACTION_RES_COMMENDABLE;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_REJECT));
+    WOLFSENTRY_EXIT_ON_TRUE(WOLFSENTRY_MASKIN_BITS(action_results, WOLFSENTRY_ACTION_RES_ACCEPT));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, tracked_id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 3);
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, rejecting_id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.commendable_count == 1);
+    for (n_disconnects = 0; n_disconnects < 3; ++n_disconnects) {
+        action_results = WOLFSENTRY_ACTION_RES_DISCONNECT;
+        WOLFSENTRY_EXIT_ON_FAILURE(
+            wolfsentry_route_event_dispatch_with_inited_result(
+                WOLFSENTRY_CONTEXT_ARGS_OUT,
+                &remote.sa,
+                &local.sa,
+                dispatch_flags,
+                NULL /* event_label */,
+                0 /* event_label_len */,
+                NULL /* caller_arg */,
+                &id,
+                &inexact_matches,
+                &action_results));
+        WOLFSENTRY_EXIT_ON_FALSE(id == tracked_id);
+    }
+    WOLFSENTRY_EXIT_ON_FALSE(regression_purge_ok(wolfsentry_route_stale_purge(WOLFSENTRY_CONTEXT_ARGS_OUT, NULL, NULL)));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_FAILURE(ITEM_NOT_FOUND, regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, tracked_id, &meta));
+
+    /* an acceptance a decision action overturns leaves no count behind. */
+    local.sa.sa_port = 91;
+    memcpy(remote.sa.addr, "\12\0\14\2", sizeof remote.addr_buf);
+    action_results = WOLFSENTRY_ACTION_RES_CONNECT;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_INSERTED | WOLFSENTRY_ACTION_RES_REJECT));
+    action_results = WOLFSENTRY_ACTION_RES_NONE;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    WOLFSENTRY_EXIT_ON_TRUE(id == accepting_id);
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 0);
+
+    /* so does one at a matched route's own limit. */
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_eventconfig_init(wolfsentry, &limited_config));
+    limited_config.max_connection_count = 1;
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_limited", -1, 10, &limited_config, WOLFSENTRY_EVENT_FLAG_NONE, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_action_append(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_limited", -1, WOLFSENTRY_ACTION_TYPE_DECISION, "flip-verdict", -1));
+    local.sa.sa_port = 93;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_insert(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            NULL /* caller_arg */,
+            &remote.sa,
+            &local.sa,
+            rule_flags | WOLFSENTRY_ROUTE_FLAG_PENALTYBOXED,
+            "verdict_limited",
+            -1,
+            &limited_id,
+            &action_results));
+    action_results = WOLFSENTRY_ACTION_RES_CONNECT;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_ACCEPT));
+    action_results = WOLFSENTRY_ACTION_RES_CONNECT;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_REJECT));
+    WOLFSENTRY_EXIT_ON_TRUE(WOLFSENTRY_MASKIN_BITS(action_results, WOLFSENTRY_ACTION_RES_ACCEPT));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, limited_id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 1);
+
+    /* a route another action inserts for some other peer leaves the CONNECT uncounted,
+     * on lookup and on direct dispatch alike. */
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_elsewhere", -1, 10, NULL /* config */, WOLFSENTRY_EVENT_FLAG_NONE, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_action_append(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_elsewhere", -1, WOLFSENTRY_ACTION_TYPE_MATCH, "insert-elsewhere", -1));
+    local.sa.sa_port = 94;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_insert(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            NULL /* caller_arg */,
+            &remote.sa,
+            &local.sa,
+            rule_flags,
+            "verdict_elsewhere",
+            -1,
+            &elsewhere_id,
+            &action_results));
+    action_results = WOLFSENTRY_ACTION_RES_CONNECT;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_INSERTED));
+    WOLFSENTRY_EXIT_ON_FALSE(id == elsewhere_id);
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_dispatch_direct(WOLFSENTRY_CONTEXT_ARGS_OUT, elsewhere_id, 0 /* by_route_p */, WOLFSENTRY_ACTION_RES_CONNECT, &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_INSERTED));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, elsewhere_id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 0);
+
+    /* a tracking event that only CONNECTs match still counts the CONNECT that made its route. */
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_eventconfig_init(wolfsentry, &limited_config));
+    limited_config.max_connection_count = 1;
+    limited_config.action_res_filter_bits_set = WOLFSENTRY_ACTION_RES_CONNECT;
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_filtered", -1, 10, &limited_config, WOLFSENTRY_EVENT_FLAG_NONE, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_filtering", -1, 10, NULL /* config */, WOLFSENTRY_EVENT_FLAG_NONE, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_action_append(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_filtering", -1, WOLFSENTRY_ACTION_TYPE_MATCH, WOLFSENTRY_BUILTIN_LABEL_PREFIX "track-peer-v1", -1));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_set_aux_event(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_filtering", -1, "verdict_filtered", -1));
+    local.sa.sa_port = 95;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_insert(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            NULL /* caller_arg */,
+            &remote.sa,
+            &local.sa,
+            rule_flags,
+            "verdict_filtering",
+            -1,
+            &filtering_id,
+            &action_results));
+    action_results = WOLFSENTRY_ACTION_RES_CONNECT;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_INSERTED | WOLFSENTRY_ACTION_RES_ACCEPT));
+    action_results = WOLFSENTRY_ACTION_RES_CONNECT;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    WOLFSENTRY_EXIT_ON_TRUE(id == filtering_id);
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_REJECT));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 1);
+
+    /* the live route's DISCONNECT reaches the generator, which hands it to the peer's route. */
+    tracked_id = id;
+    action_results = WOLFSENTRY_ACTION_RES_DISCONNECT;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(id == filtering_id);
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, tracked_id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 0);
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, filtering_id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 0);
+    action_results = WOLFSENTRY_ACTION_RES_CONNECT;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(id == tracked_id);
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, tracked_id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 1);
+
+    /* and once that route drains, a reconnect through the generator is still held to its limit. */
+    tracked_id = id;
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_SUCCESS(DEFERRED, regression_delete(WOLFSENTRY_CONTEXT_ARGS_OUT, tracked_id));
+    action_results = WOLFSENTRY_ACTION_RES_CONNECT;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(id == filtering_id);
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_REJECT));
+    WOLFSENTRY_EXIT_ON_TRUE(WOLFSENTRY_MASKIN_BITS(action_results, WOLFSENTRY_ACTION_RES_INSERTED));
+    WOLFSENTRY_EXIT_ON_TRUE(WOLFSENTRY_MASKIN_BITS(action_results, WOLFSENTRY_ACTION_RES_ACCEPT));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, tracked_id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 1);
+
+    /* its DISCONNECT reaches the generator, which hands it to the peer's route, so it drains. */
+    action_results = WOLFSENTRY_ACTION_RES_DISCONNECT;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(id == filtering_id);
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, tracked_id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 0);
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, filtering_id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 0);
+
+    /* flags the tracking event adds on insert change the route's key, not where its CONNECT counts. */
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_eventconfig_init(wolfsentry, &limited_config));
+    limited_config.max_connection_count = 1;
+    limited_config.route_flags_to_add_on_insert = WOLFSENTRY_ROUTE_FLAG_SA_REMOTE_PORT_WILDCARD;
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_rekeyed", -1, 10, &limited_config, WOLFSENTRY_EVENT_FLAG_NONE, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_rekeying", -1, 10, NULL /* config */, WOLFSENTRY_EVENT_FLAG_NONE, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_action_append(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_rekeying", -1, WOLFSENTRY_ACTION_TYPE_MATCH, WOLFSENTRY_BUILTIN_LABEL_PREFIX "track-peer-v1", -1));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_set_aux_event(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_rekeying", -1, "verdict_rekeyed", -1));
+    local.sa.sa_port = 96;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_insert(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            NULL /* caller_arg */,
+            &remote.sa,
+            &local.sa,
+            rule_flags,
+            "verdict_rekeying",
+            -1,
+            &rekeying_id,
+            &action_results));
+    action_results = WOLFSENTRY_ACTION_RES_CONNECT;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_INSERTED | WOLFSENTRY_ACTION_RES_ACCEPT));
+    action_results = WOLFSENTRY_ACTION_RES_CONNECT;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    WOLFSENTRY_EXIT_ON_TRUE(id == rekeying_id);
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_REJECT));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 1);
+
+    /* a CONNECT whose new route a later match action deletes has nowhere to count, so stays refused. */
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_doomed", -1, 10, NULL /* config */, WOLFSENTRY_EVENT_FLAG_NONE, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_action_append(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_doomed", -1, WOLFSENTRY_ACTION_TYPE_INSERT, "delete-tracked", -1));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_dooming", -1, 10, NULL /* config */, WOLFSENTRY_EVENT_FLAG_NONE, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_action_append(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_dooming", -1, WOLFSENTRY_ACTION_TYPE_MATCH, WOLFSENTRY_BUILTIN_LABEL_PREFIX "track-peer-v1", -1));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_action_append(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_dooming", -1, WOLFSENTRY_ACTION_TYPE_MATCH, "delete-tracked", -1));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_set_aux_event(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_dooming", -1, "verdict_doomed", -1));
+    local.sa.sa_port = 97;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_insert(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            NULL /* caller_arg */,
+            &remote.sa,
+            &local.sa,
+            rule_flags,
+            "verdict_dooming",
+            -1,
+            &dooming_id,
+            &action_results));
+    action_results = WOLFSENTRY_ACTION_RES_CONNECT;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(id == dooming_id);
+    WOLFSENTRY_EXIT_ON_FALSE(regression_tracked_doomed_id == WOLFSENTRY_ENT_ID_NONE);
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_INSERTED | WOLFSENTRY_ACTION_RES_REJECT));
+    WOLFSENTRY_EXIT_ON_TRUE(WOLFSENTRY_MASKIN_BITS(action_results, WOLFSENTRY_ACTION_RES_ACCEPT));
+
+    /* another action's insert leaves the peer's draining tracked route uncharged. */
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_eventconfig_init(wolfsentry, &limited_config));
+    limited_config.max_connection_count = 5;
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_mixed_aux", -1, 10, &limited_config, WOLFSENTRY_EVENT_FLAG_NONE, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_mixed", -1, 10, NULL /* config */, WOLFSENTRY_EVENT_FLAG_NONE, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_action_append(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_mixed", -1, WOLFSENTRY_ACTION_TYPE_MATCH, WOLFSENTRY_BUILTIN_LABEL_PREFIX "track-peer-v1", -1));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_set_aux_event(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_mixed", -1, "verdict_mixed_aux", -1));
+    local.sa.sa_port = 98;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_insert(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            NULL /* caller_arg */,
+            &remote.sa,
+            &local.sa,
+            rule_flags,
+            "verdict_mixed",
+            -1,
+            &mixed_id,
+            &action_results));
+    action_results = WOLFSENTRY_ACTION_RES_CONNECT;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_INSERTED | WOLFSENTRY_ACTION_RES_ACCEPT));
+    action_results = WOLFSENTRY_ACTION_RES_NONE;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    tracked_id = id;
+    WOLFSENTRY_EXIT_ON_TRUE(tracked_id == mixed_id);
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_SUCCESS(DEFERRED, regression_delete(WOLFSENTRY_CONTEXT_ARGS_OUT, tracked_id));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_action_delete(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_mixed", -1, WOLFSENTRY_ACTION_TYPE_MATCH, WOLFSENTRY_BUILTIN_LABEL_PREFIX "track-peer-v1", -1));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_action_append(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_mixed", -1, WOLFSENTRY_ACTION_TYPE_MATCH, "insert-elsewhere", -1));
+    action_results = WOLFSENTRY_ACTION_RES_CONNECT;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(id == mixed_id);
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_INSERTED | WOLFSENTRY_ACTION_RES_ACCEPT));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, tracked_id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 1);
+
+    /* the derogatory and commendable results counted are those left once every match action has run. */
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_late_aux", -1, 10, &limited_config, WOLFSENTRY_EVENT_FLAG_NONE, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_late", -1, 10, NULL /* config */, WOLFSENTRY_EVENT_FLAG_NONE, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_action_append(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_late", -1, WOLFSENTRY_ACTION_TYPE_MATCH, WOLFSENTRY_BUILTIN_LABEL_PREFIX "track-peer-v1", -1));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_action_append(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_late", -1, WOLFSENTRY_ACTION_TYPE_MATCH, "late-results", -1));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_set_aux_event(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_late", -1, "verdict_late_aux", -1));
+    local.sa.sa_port = 99;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_insert(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            NULL /* caller_arg */,
+            &remote.sa,
+            &local.sa,
+            rule_flags,
+            "verdict_late",
+            -1,
+            &late_id,
+            &action_results));
+    action_results = WOLFSENTRY_ACTION_RES_CONNECT;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_INSERTED));
+    action_results = WOLFSENTRY_ACTION_RES_NONE;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    tracked_id = id;
+    WOLFSENTRY_EXIT_ON_TRUE(tracked_id == late_id);
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_SUCCESS(DEFERRED, regression_delete(WOLFSENTRY_CONTEXT_ARGS_OUT, tracked_id));
+    action_results = WOLFSENTRY_ACTION_RES_CONNECT | WOLFSENTRY_ACTION_RES_COMMENDABLE;
+    regression_late_target_id = (wolfsentry_ent_id_t)1;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(id == late_id);
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, tracked_id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE((meta.connection_count == 2) && (meta.derogatory_count == 0) && (meta.commendable_count == 0));
+    /* the dispatch's subject keeps no identity of its own. */
+    WOLFSENTRY_EXIT_ON_FALSE(regression_late_target_id == WOLFSENTRY_ENT_ID_NONE);
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, late_id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE((meta.derogatory_count == 1) && (meta.commendable_count == 0));
+
+    /* tracked from a post action and again from a match action after the target widens,
+     * the CONNECT counts on the first, most specific route, which its DISCONNECT reaches. */
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_twice_aux", -1, 10, &limited_config, WOLFSENTRY_EVENT_FLAG_NONE, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_twice", -1, 10, NULL /* config */, WOLFSENTRY_EVENT_FLAG_NONE, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_action_append(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_twice", -1, WOLFSENTRY_ACTION_TYPE_MATCH, WOLFSENTRY_BUILTIN_LABEL_PREFIX "track-peer-v1", -1));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_set_aux_event(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_twice", -1, "verdict_twice_aux", -1));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_trigger", -1, 10, NULL /* config */, WOLFSENTRY_EVENT_FLAG_NONE, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_action_append(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_trigger", -1, WOLFSENTRY_ACTION_TYPE_POST, WOLFSENTRY_BUILTIN_LABEL_PREFIX "track-peer-v1", -1));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_action_append(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_trigger", -1, WOLFSENTRY_ACTION_TYPE_POST, "widen-target", -1));
+    local.sa.sa_port = 100;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_insert(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            NULL /* caller_arg */,
+            &remote.sa,
+            &local.sa,
+            rule_flags,
+            "verdict_twice",
+            -1,
+            &twice_id,
+            &action_results));
+    action_results = WOLFSENTRY_ACTION_RES_CONNECT;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            "verdict_trigger",
+            WOLFSENTRY_LENGTH_NULL_TERMINATED,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(id == twice_id);
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_INSERTED));
+    action_results = WOLFSENTRY_ACTION_RES_NONE;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    tracked_id = id;
+    WOLFSENTRY_EXIT_ON_TRUE(tracked_id == twice_id);
+    remote.sa.sa_port = 5556;
+    action_results = WOLFSENTRY_ACTION_RES_NONE;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    wide_id = id;
+    remote.sa.sa_port = 5555;
+    WOLFSENTRY_EXIT_ON_TRUE((wide_id == twice_id) || (wide_id == tracked_id));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, tracked_id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 1);
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, wide_id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 0);
+
+    /* a DISCONNECT handed to the peer's route is counted there though another action inserts a route. */
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_eventconfig_init(wolfsentry, &limited_config));
+    limited_config.max_connection_count = 5;
+    limited_config.action_res_filter_bits_set = WOLFSENTRY_ACTION_RES_CONNECT;
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_inserting_aux", -1, 10, &limited_config, WOLFSENTRY_EVENT_FLAG_NONE, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_inserting", -1, 10, NULL /* config */, WOLFSENTRY_EVENT_FLAG_NONE, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_action_append(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_inserting", -1, WOLFSENTRY_ACTION_TYPE_MATCH, WOLFSENTRY_BUILTIN_LABEL_PREFIX "track-peer-v1", -1));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_action_append(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_inserting", -1, WOLFSENTRY_ACTION_TYPE_MATCH, "insert-elsewhere", -1));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_set_aux_event(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_inserting", -1, "verdict_inserting_aux", -1));
+    local.sa.sa_port = 102;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_insert(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            NULL /* caller_arg */,
+            &remote.sa,
+            &local.sa,
+            rule_flags,
+            "verdict_inserting",
+            -1,
+            &inserting_id,
+            &action_results));
+    action_results = WOLFSENTRY_ACTION_RES_CONNECT;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_INSERTED));
+    action_results = WOLFSENTRY_ACTION_RES_CONNECT;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    tracked_id = id;
+    WOLFSENTRY_EXIT_ON_TRUE(tracked_id == inserting_id);
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, tracked_id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 2);
+    action_results = WOLFSENTRY_ACTION_RES_DISCONNECT;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(id == inserting_id);
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_INSERTED));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, tracked_id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 1);
+
+    /* a draining route releases its connections though a match action inserts a route meanwhile. */
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_eventconfig_init(wolfsentry, &limited_config));
+    limited_config.max_connection_count = 5;
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_insert(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_drain_inserting", -1, 10, &limited_config, WOLFSENTRY_EVENT_FLAG_NONE, &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_event_action_append(WOLFSENTRY_CONTEXT_ARGS_OUT, "verdict_drain_inserting", -1, WOLFSENTRY_ACTION_TYPE_MATCH, "insert-on-disconnect", -1));
+    local.sa.sa_port = 103;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_insert(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            NULL /* caller_arg */,
+            &remote.sa,
+            &local.sa,
+            rule_flags,
+            "verdict_drain_inserting",
+            -1,
+            &inserting_id,
+            &action_results));
+    action_results = WOLFSENTRY_ACTION_RES_CONNECT;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    action_results = WOLFSENTRY_ACTION_RES_CONNECT;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(id == inserting_id);
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, inserting_id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 2);
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_SUCCESS(DEFERRED, regression_delete(WOLFSENTRY_CONTEXT_ARGS_OUT, inserting_id));
+    action_results = WOLFSENTRY_ACTION_RES_DISCONNECT | WOLFSENTRY_ACTION_RES_CONNECT;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(id == inserting_id);
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_INSERTED | WOLFSENTRY_ACTION_RES_REJECT));
+    WOLFSENTRY_EXIT_ON_TRUE(WOLFSENTRY_MASKIN_BITS(action_results, WOLFSENTRY_ACTION_RES_ACCEPT));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, inserting_id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 1);
+    action_results = WOLFSENTRY_ACTION_RES_DISCONNECT;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(id == inserting_id);
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_INSERTED));
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, inserting_id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 0);
+    WOLFSENTRY_EXIT_ON_FALSE(regression_purge_ok(wolfsentry_route_stale_purge(WOLFSENTRY_CONTEXT_ARGS_OUT, NULL, NULL)));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_FAILURE(ITEM_NOT_FOUND, regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, inserting_id, &meta));
+
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_shutdown(WOLFSENTRY_CONTEXT_ARGS_OUT_EX(&wolfsentry)));
+
+    WOLFSENTRY_EXIT_ON_FAILURE(WOLFSENTRY_THREAD_TAILER(WOLFSENTRY_THREAD_FLAG_NONE));
+
+    WOLFSENTRY_RETURN_OK;
+}
+
 static int test_track_peer_connect_count(void) {
     struct wolfsentry_context *wolfsentry;
-    struct wolfsentry_eventconfig limit_config, nocount_config, nolimit_config;
+    struct wolfsentry_eventconfig limit_config, nocount_config, nolimit_config, filtered_config;
     struct wolfsentry_route_exports ephemeral_exports;
+    struct wolfsentry_route_metadata_exports meta;
+    wolfsentry_ent_id_t filtered_id, generator_id, tracked_id;
     struct {
         struct wolfsentry_sockaddr sa;
         byte addr_buf[4];
@@ -9016,6 +10901,14 @@ static int test_track_peer_connect_count(void) {
     wolfsentry_route_flags_t inexact_matches;
     wolfsentry_action_res_t action_results;
     wolfsentry_ent_id_t id;
+    int n_disconnects;
+    size_t connect_bit_i;
+    static const wolfsentry_action_res_t connect_like_bits[] = {
+        WOLFSENTRY_ACTION_RES_NONE,
+        WOLFSENTRY_ACTION_RES_CONNECTING_OUT,
+        WOLFSENTRY_ACTION_RES_BINDING,
+        WOLFSENTRY_ACTION_RES_LISTENING
+    };
 
 #ifdef WOLFSENTRY_HAVE_DESIGNATED_INITIALIZERS
     static const struct wolfsentry_eventconfig config = { .route_private_data_size = PRIVATE_DATA_SIZE, .route_private_data_alignment = PRIVATE_DATA_ALIGNMENT, .max_connection_count = 10 };
@@ -9294,6 +11187,280 @@ static int test_track_peer_connect_count(void) {
 
     WOLFSENTRY_EXIT_ON_FAILURE(test_dynamic_ephemeral_route_exports(WOLFSENTRY_CONTEXT_ARGS_OUT, 3, &ephemeral_exports));
     WOLFSENTRY_EXIT_ON_FALSE(ephemeral_exports.meta.connection_count == 0);
+
+    /* a CONNECT that spawns a tracking route but is itself rejected leaves no count on that route. */
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_event_set_aux_event(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            "track_peer_cc_generator",
+            -1,
+            "track_peer_cc_limit",
+            -1));
+
+    local.sa.sa_port = 444;
+    memset(remote.sa.addr, 0, sizeof remote.addr_buf);
+    remote.sa.sa_port = 0;
+    WOLFSENTRY_CLEAR_BITS(rule_flags, WOLFSENTRY_ROUTE_FLAG_GREENLISTED);
+    WOLFSENTRY_SET_BITS(rule_flags, WOLFSENTRY_ROUTE_FLAG_PENALTYBOXED);
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_insert(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            NULL /* caller_arg */,
+            &remote.sa,
+            &local.sa,
+            rule_flags,
+            "track_peer_cc_generator",
+            -1,
+            &id,
+            &action_results));
+
+    remote.sa.sa_port = 4567;
+    memcpy(remote.sa.addr, "\12\0\5\4", sizeof remote.addr_buf);
+
+    action_results = WOLFSENTRY_ACTION_RES_CONNECT;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_INSERTED));
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_REJECT));
+
+    WOLFSENTRY_EXIT_ON_FAILURE(test_dynamic_ephemeral_route_exports(WOLFSENTRY_CONTEXT_ARGS_OUT, 4, &ephemeral_exports));
+    WOLFSENTRY_EXIT_ON_FALSE(ephemeral_exports.meta.connection_count == 0);
+
+    /* the spawning CONNECT is counted where its DISCONNECT lands, not on a
+     * higher-priority route whose filter kept it out of both. */
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_eventconfig_init(wolfsentry, &filtered_config));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_interval_from_seconds(wolfsentry, 60, 0, &filtered_config.route_idle_time_for_purge));
+    filtered_config.max_connection_count = 1;
+    filtered_config.action_res_filter_bits_set = WOLFSENTRY_ACTION_RES_USER0;
+
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_event_insert(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            "track_peer_cc_filtered",
+            -1 /* label_len */,
+            5,
+            &filtered_config,
+            WOLFSENTRY_EVENT_FLAG_NONE,
+            &id));
+
+    local.sa.sa_port = 445;
+    WOLFSENTRY_CLEAR_BITS(rule_flags, WOLFSENTRY_ROUTE_FLAG_PENALTYBOXED);
+    WOLFSENTRY_SET_BITS(rule_flags, WOLFSENTRY_ROUTE_FLAG_GREENLISTED);
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_insert(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            NULL /* caller_arg */,
+            &remote.sa,
+            &local.sa,
+            rule_flags,
+            "track_peer_cc_generator",
+            -1,
+            &id,
+            &action_results));
+
+    WOLFSENTRY_CLEAR_BITS(rule_flags, WOLFSENTRY_ROUTE_FLAG_SA_REMOTE_ADDR_WILDCARD);
+    remote.sa.addr_len = 3 * BITS_PER_BYTE;
+    memcpy(remote.sa.addr, "\12\0\6\0", sizeof remote.addr_buf);
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_insert(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            NULL /* caller_arg */,
+            &remote.sa,
+            &local.sa,
+            rule_flags,
+            "track_peer_cc_filtered",
+            -1,
+            &filtered_id,
+            &action_results));
+
+    remote.sa.addr_len = sizeof remote.addr_buf * BITS_PER_BYTE;
+    remote.sa.sa_port = 5678;
+    memcpy(remote.sa.addr, "\12\0\6\5", sizeof remote.addr_buf);
+
+    action_results = WOLFSENTRY_ACTION_RES_CONNECT;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_INSERTED));
+    WOLFSENTRY_EXIT_ON_TRUE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_REJECT));
+
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, filtered_id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 0);
+    WOLFSENTRY_EXIT_ON_FAILURE(test_dynamic_ephemeral_route_exports(WOLFSENTRY_CONTEXT_ARGS_OUT, 5, &ephemeral_exports));
+    WOLFSENTRY_EXIT_ON_FALSE(ephemeral_exports.meta.connection_count == 1);
+
+    action_results = WOLFSENTRY_ACTION_RES_DISCONNECT;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    WOLFSENTRY_EXIT_ON_TRUE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_REJECT));
+
+    WOLFSENTRY_EXIT_ON_FAILURE(test_dynamic_ephemeral_route_exports(WOLFSENTRY_CONTEXT_ARGS_OUT, 5, &ephemeral_exports));
+    WOLFSENTRY_EXIT_ON_FALSE(ephemeral_exports.meta.connection_count == 0);
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, filtered_id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 0);
+
+    /* a peer reconnecting while its tracked route drains is counted on that
+     * route, not on the generator it fell through to, and the delete stands. */
+    limit_config.max_connection_count = 2;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_event_insert(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            "track_peer_cc_limit2",
+            -1 /* label_len */,
+            10,
+            &limit_config,
+            WOLFSENTRY_EVENT_FLAG_NONE,
+            &id));
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_event_set_aux_event(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            "track_peer_cc_generator",
+            -1,
+            "track_peer_cc_limit2",
+            -1));
+
+    local.sa.sa_port = 447;
+    WOLFSENTRY_SET_BITS(rule_flags, WOLFSENTRY_ROUTE_FLAG_SA_REMOTE_ADDR_WILDCARD);
+    memset(remote.sa.addr, 0, sizeof remote.addr_buf);
+    remote.sa.sa_port = 0;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_insert(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            NULL /* caller_arg */,
+            &remote.sa,
+            &local.sa,
+            rule_flags,
+            "track_peer_cc_generator",
+            -1,
+            &generator_id,
+            &action_results));
+
+    remote.sa.sa_port = 6789;
+    memcpy(remote.sa.addr, "\12\0\7\6", sizeof remote.addr_buf);
+
+    action_results = WOLFSENTRY_ACTION_RES_CONNECT;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_INSERTED));
+
+    action_results = WOLFSENTRY_ACTION_RES_NONE;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    tracked_id = id;
+    WOLFSENTRY_EXIT_ON_TRUE(tracked_id == generator_id);
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_SUCCESS(DEFERRED, regression_delete(WOLFSENTRY_CONTEXT_ARGS_OUT, tracked_id));
+
+    action_results = WOLFSENTRY_ACTION_RES_CONNECT;
+    WOLFSENTRY_EXIT_ON_FAILURE(
+        wolfsentry_route_event_dispatch_with_inited_result(
+            WOLFSENTRY_CONTEXT_ARGS_OUT,
+            &remote.sa,
+            &local.sa,
+            dispatch_flags,
+            NULL /* event_label */,
+            0 /* event_label_len */,
+            NULL /* caller_arg */,
+            &id,
+            &inexact_matches,
+            &action_results));
+    WOLFSENTRY_EXIT_ON_TRUE(WOLFSENTRY_MASKIN_BITS(action_results, WOLFSENTRY_ACTION_RES_INSERTED));
+    WOLFSENTRY_EXIT_ON_TRUE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_REJECT));
+
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, tracked_id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 2);
+    WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, generator_id, &meta));
+    WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 0);
+
+    /* at the limit the reconnect is refused, whatever connect-like bits come with it,
+     * and the route is reclaimed once both close. */
+    for (connect_bit_i = 0; connect_bit_i < sizeof connect_like_bits / sizeof connect_like_bits[0]; ++connect_bit_i) {
+        action_results = WOLFSENTRY_ACTION_RES_CONNECT | connect_like_bits[connect_bit_i];
+        WOLFSENTRY_EXIT_ON_FAILURE(
+            wolfsentry_route_event_dispatch_with_inited_result(
+                WOLFSENTRY_CONTEXT_ARGS_OUT,
+                &remote.sa,
+                &local.sa,
+                dispatch_flags,
+                NULL /* event_label */,
+                0 /* event_label_len */,
+                NULL /* caller_arg */,
+                &id,
+                &inexact_matches,
+                &action_results));
+        WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_CHECK_BITS(action_results, WOLFSENTRY_ACTION_RES_REJECT));
+        WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, tracked_id, &meta));
+        WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 2);
+        WOLFSENTRY_EXIT_ON_FAILURE(regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, generator_id, &meta));
+        WOLFSENTRY_EXIT_ON_FALSE(meta.connection_count == 0);
+    }
+
+    for (n_disconnects = 0; n_disconnects < 2; ++n_disconnects) {
+        action_results = WOLFSENTRY_ACTION_RES_DISCONNECT;
+        WOLFSENTRY_EXIT_ON_FAILURE(
+            wolfsentry_route_event_dispatch_with_inited_result(
+                WOLFSENTRY_CONTEXT_ARGS_OUT,
+                &remote.sa,
+                &local.sa,
+                dispatch_flags,
+                NULL /* event_label */,
+                0 /* event_label_len */,
+                NULL /* caller_arg */,
+                &id,
+                &inexact_matches,
+                &action_results));
+        WOLFSENTRY_EXIT_ON_FALSE(id == tracked_id);
+    }
+    WOLFSENTRY_EXIT_ON_FALSE(regression_purge_ok(wolfsentry_route_stale_purge(WOLFSENTRY_CONTEXT_ARGS_OUT, NULL, NULL)));
+    WOLFSENTRY_EXIT_UNLESS_EXPECTED_FAILURE(ITEM_NOT_FOUND, regression_route_meta(WOLFSENTRY_CONTEXT_ARGS_OUT, tracked_id, &meta));
 
     WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_shutdown(WOLFSENTRY_CONTEXT_ARGS_OUT_EX(&wolfsentry)));
 
@@ -13601,6 +15768,21 @@ static int test_json(const char *fname, const char *extra_fname) {
             struct wolfsentry_route_exports ephemeral_route_exports;
             wolfsentry_ent_id_t reinsert_id;
             wolfsentry_time_t purge_after_after_deletion;
+            wolfsentry_route_flags_t flags_before, flags_after;
+
+            /* a refused CONNECT leaves no count, so let this one through. */
+            WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_context_lock_mutex(WOLFSENTRY_CONTEXT_ARGS_OUT));
+            WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_table_ent_get_by_id(WOLFSENTRY_CONTEXT_ARGS_OUT, id, (struct wolfsentry_table_ent_header **)&ephemeral_route));
+            WOLFSENTRY_EXIT_ON_FAILURE(
+                wolfsentry_route_update_flags(
+                    WOLFSENTRY_CONTEXT_ARGS_OUT,
+                    ephemeral_route,
+                    WOLFSENTRY_ROUTE_FLAG_GREENLISTED,
+                    WOLFSENTRY_ROUTE_FLAG_NONE,
+                    &flags_before,
+                    &flags_after,
+                    &action_results));
+            WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_context_unlock(WOLFSENTRY_CONTEXT_ARGS_OUT));
 
             /* increment connection_count. */
             action_results = WOLFSENTRY_ACTION_RES_CONNECT;
@@ -15738,6 +17920,18 @@ int main(int argc, char* argv[]) {
     ret = test_track_peer_connect_count();
     if (! WOLFSENTRY_ERROR_CODE_IS(ret, OK)) {
         (void)fprintf(stderr, "test_track_peer_connect_count failed, " WOLFSENTRY_ERROR_FMT "\n", WOLFSENTRY_ERROR_FMT_ARGS(ret));
+        err = 1;
+    }
+
+    ret = test_delete_route_mid_dispatch();
+    if (! WOLFSENTRY_ERROR_CODE_IS(ret, OK)) {
+        (void)fprintf(stderr, "test_delete_route_mid_dispatch failed, " WOLFSENTRY_ERROR_FMT "\n", WOLFSENTRY_ERROR_FMT_ARGS(ret));
+        err = 1;
+    }
+
+    ret = test_track_peer_verdict_accounting();
+    if (! WOLFSENTRY_ERROR_CODE_IS(ret, OK)) {
+        (void)fprintf(stderr, "test_track_peer_verdict_accounting failed, " WOLFSENTRY_ERROR_FMT "\n", WOLFSENTRY_ERROR_FMT_ARGS(ret));
         err = 1;
     }
 
