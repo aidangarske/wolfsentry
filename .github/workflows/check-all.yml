@@ -69,7 +69,8 @@ jobs:
         retry() { for attempt in 1 2 3; do "$@" && return 0; [ "$attempt" -lt 3 ] && sleep $((attempt * 15)); done; return 1; }
         retry docker pull "$CHECK_ALL_IMAGE"
     # make pre-push-check runs scripts/pre-push.sh, which runs make check-all on this commit.
-    # the distro's gcc 14 arm-none-eabi builds ~9% larger FreeRTOS images than the Makefile limits assume.
+    # the distro's gcc 14 arm-none-eabi builds ~10% larger FreeRTOS images than the Makefile limits assume;
+    # these limits are its measured sizes plus about 2 KB, so growth still trips them.
     # the JSON corpus is on tmpfs because qemu-user cannot pass ext4's 64-bit dir cookies to armeb tests.
     - name: make pre-push-check
       run: |
@@ -81,8 +82,8 @@ jobs:
           --env CLANG_PATH=/usr/bin \
           --env NOTIFICATION_SANDBOX= \
           --env ANALYZER_CONFIG=analyzer-config.ci.sh \
-          --env FREERTOS_ARM32_MAX_IMAGE_SIZE=263000 \
-          --env FREERTOS_ARM32_MAX_SECTIONS_SIZE=141000 \
-          --env FREERTOS_ARM32_THUMB_MAX_SECTIONS_SIZE=141000 \
+          --env FREERTOS_ARM32_MAX_IMAGE_SIZE=261000 \
+          --env FREERTOS_ARM32_MAX_SECTIONS_SIZE=140000 \
+          --env FREERTOS_ARM32_THUMB_MAX_SECTIONS_SIZE=140500 \
           "$CHECK_ALL_IMAGE" \
           bash -ec 'cp -a /workspace/JSON-Schema-Test-Suite/. tests/JSON-Schema-Test-Suite/; git config --global --add safe.directory "*"; make pre-push-check'
