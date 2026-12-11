@@ -11678,6 +11678,7 @@ static int test_kv_render_float_roundtrip(void) {
     struct wolfsentry_context *wolfsentry;
     char buf[64];
     double stored = 3.141592653589793;
+    double inf_val, nan_val;
 #ifndef WOLFSENTRY_NO_JSON
     char json[128];
     int json_len;
@@ -11706,6 +11707,26 @@ static int test_kv_render_float_roundtrip(void) {
 
     /* the rendered form must reparse to the exact same double. */
     WOLFSENTRY_EXIT_ON_FALSE(strtod(buf, NULL) == stored);
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_user_value_delete(WOLFSENTRY_CONTEXT_ARGS_OUT, "pi", WOLFSENTRY_LENGTH_NULL_TERMINATED));
+
+    /* the shortest text that reads back exactly. */
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_user_value_store_double(WOLFSENTRY_CONTEXT_ARGS_OUT, "tenth", WOLFSENTRY_LENGTH_NULL_TERMINATED, 0.1, 0));
+    WOLFSENTRY_EXIT_ON_FAILURE(render_only_user_value(WOLFSENTRY_CONTEXT_ARGS_OUT, buf, (int)sizeof buf));
+    WOLFSENTRY_EXIT_ON_FALSE(strcmp(buf, "0.1") == 0);
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_user_value_delete(WOLFSENTRY_CONTEXT_ARGS_OUT, "tenth", WOLFSENTRY_LENGTH_NULL_TERMINATED));
+
+    /* NaN and infinities are refused at store time, so no renderer meets one.
+     * strtod() returns HUGE_VAL on overflow, an infinity wherever the platform has one. */
+    inf_val = strtod("1e999", NULL);
+    if (inf_val > 1.7976931348623157e308) {
+        WOLFSENTRY_EXIT_UNLESS_EXPECTED_FAILURE(INVALID_ARG, wolfsentry_user_value_store_double(WOLFSENTRY_CONTEXT_ARGS_OUT, "inf", WOLFSENTRY_LENGTH_NULL_TERMINATED, inf_val, 0));
+        WOLFSENTRY_EXIT_UNLESS_EXPECTED_FAILURE(INVALID_ARG, wolfsentry_user_value_store_double(WOLFSENTRY_CONTEXT_ARGS_OUT, "ninf", WOLFSENTRY_LENGTH_NULL_TERMINATED, -inf_val, 0));
+    }
+    /* a C89 strtod() reads no NaN, and returns 0. */
+    nan_val = strtod("nan", NULL);
+    if (nan_val != 0.0)
+        WOLFSENTRY_EXIT_UNLESS_EXPECTED_FAILURE(INVALID_ARG, wolfsentry_user_value_store_double(WOLFSENTRY_CONTEXT_ARGS_OUT, "nan", WOLFSENTRY_LENGTH_NULL_TERMINATED, nan_val, 0));
+    WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_user_value_store_double(WOLFSENTRY_CONTEXT_ARGS_OUT, "pi", WOLFSENTRY_LENGTH_NULL_TERMINATED, stored, 0));
 
 #ifndef WOLFSENTRY_NO_JSON
     /* the longest %.17g form, 24 characters, must reload through the JSON loader */
@@ -11756,7 +11777,7 @@ static int test_kv_render_float_roundtrip(void) {
 #ifndef WOLFSENTRY_C89
 static int test_kv_render_nonfinite_float(void) {
     struct wolfsentry_context *wolfsentry;
-    char buf[64];
+    double stored;
     static const char * const labels[3] = { "nan_val", "inf_val", "ninf_val" };
     double values[3];
     int i;
@@ -11775,19 +11796,17 @@ static int test_kv_render_nonfinite_float(void) {
             &wolfsentry,
             WOLFSENTRY_INIT_FLAG_NONE));
 
-    /* no JSON form reloads as a non-finite float, so rendering must fail at
-     * export rather than produce something that fails or changes type on load.
+    /* no JSON form reloads as a non-finite float, so such a value is refused
+     * when stored, and the renderer never meets one.
      */
     for (i = 0; i < 3; ++i) {
-        WOLFSENTRY_EXIT_ON_FAILURE(
+        WOLFSENTRY_EXIT_UNLESS_EXPECTED_FAILURE(
+            INVALID_ARG,
             wolfsentry_user_value_store_double(
                 WOLFSENTRY_CONTEXT_ARGS_OUT,
                 labels[i], WOLFSENTRY_LENGTH_NULL_TERMINATED,
                 values[i], 0));
-        WOLFSENTRY_EXIT_UNLESS_EXPECTED_FAILURE(INVALID_ARG, render_only_user_value(WOLFSENTRY_CONTEXT_ARGS_OUT, buf, (int)sizeof buf));
-        WOLFSENTRY_EXIT_ON_FAILURE(
-            wolfsentry_user_value_delete(
-                WOLFSENTRY_CONTEXT_ARGS_OUT, labels[i], WOLFSENTRY_LENGTH_NULL_TERMINATED));
+        WOLFSENTRY_EXIT_UNLESS_EXPECTED_FAILURE(ITEM_NOT_FOUND, wolfsentry_user_value_get_float(WOLFSENTRY_CONTEXT_ARGS_OUT, labels[i], WOLFSENTRY_LENGTH_NULL_TERMINATED, &stored));
     }
 
     WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_shutdown(WOLFSENTRY_CONTEXT_ARGS_OUT_EX(&wolfsentry)));
@@ -15100,20 +15119,29 @@ static wolfsentry_errcode_t test_json_sax_nonfinite_dump(void) {
     WOLFSENTRY_EXIT_ON_FAILURE(json_number_to_double((const unsigned char *)"1e999", 5, &inf));
     WOLFSENTRY_EXIT_ON_FALSE(inf > 1.7976931348623157e308);
 
-    WOLFSENTRY_EXIT_ON_FAILURE(sax_dump_double_text(inf, &cap));
-    WOLFSENTRY_EXIT_ON_FALSE(strcmp(cap.text, "null") == 0);
+    /* like wolfsentry_kv_render_value(), refuse rather than write a null that reloads as another type. */
+    WOLFSENTRY_EXIT_ON_FALSE(sax_dump_double_text(inf, &cap) == JSON_ERR_NONFINITE);
+    WOLFSENTRY_EXIT_ON_FALSE(cap.len == 0);
 
-    WOLFSENTRY_EXIT_ON_FAILURE(sax_dump_double_text(-inf, &cap));
-    WOLFSENTRY_EXIT_ON_FALSE(strcmp(cap.text, "null") == 0);
+    WOLFSENTRY_EXIT_ON_FALSE(sax_dump_double_text(-inf, &cap) == JSON_ERR_NONFINITE);
+    WOLFSENTRY_EXIT_ON_FALSE(cap.len == 0);
 
     WOLFSENTRY_EXIT_ON_FAILURE(json_number_to_double((const unsigned char *)"nan", 3, &reparsed));
-    WOLFSENTRY_EXIT_ON_FAILURE(sax_dump_double_text(reparsed, &cap));
-    WOLFSENTRY_EXIT_ON_FALSE(strcmp(cap.text, "null") == 0);
+    WOLFSENTRY_EXIT_ON_FALSE(sax_dump_double_text(reparsed, &cap) == JSON_ERR_NONFINITE);
+    WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_ERROR_CODE_IS(wolfsentry_centijson_errcode_translate(JSON_ERR_NONFINITE), INVALID_ARG));
+    WOLFSENTRY_EXIT_ON_FALSE(strcmp(json_error_str(JSON_ERR_NONFINITE), "Non-finite number") == 0);
+    WOLFSENTRY_EXIT_ON_FALSE(strcmp(json_error_str(JSON_ERR_NOT_INITED), "Parser not initialized") == 0);
 
     WOLFSENTRY_EXIT_ON_FAILURE(sax_dump_double_text(1.0, &cap));
     WOLFSENTRY_EXIT_ON_FALSE(strcmp(cap.text, "1.0") == 0);
     WOLFSENTRY_EXIT_ON_FAILURE(json_number_to_double((const unsigned char *)cap.text, cap.len, &reparsed));
     WOLFSENTRY_EXIT_ON_FALSE(reparsed == 1.0);
+
+    /* the shortest text that reads back exactly. */
+    WOLFSENTRY_EXIT_ON_FAILURE(sax_dump_double_text(0.1, &cap));
+    WOLFSENTRY_EXIT_ON_FALSE(strcmp(cap.text, "0.1") == 0);
+    WOLFSENTRY_EXIT_ON_FAILURE(sax_dump_double_text(0.30000000000000004, &cap));
+    WOLFSENTRY_EXIT_ON_FALSE(strcmp(cap.text, "0.30000000000000004") == 0);
 
     WOLFSENTRY_RETURN_OK;
 }

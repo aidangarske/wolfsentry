@@ -1323,7 +1323,6 @@ json_dump_uint64(uint64_t u64, JSON_DUMP_CALLBACK write_func, void* user_data)
 WOLFSENTRY_API int
 json_dump_double(double dbl, JSON_DUMP_CALLBACK write_func, void* user_data)
 {
-    static const char fmt[] = "%.17g";
     static const size_t extra_bytes = 2;    /* Space reserved for ".0" */
 #ifdef CENTIJSON_USE_LOCALE
     struct lconv* locale_info;
@@ -1337,13 +1336,19 @@ json_dump_double(double dbl, JSON_DUMP_CALLBACK write_func, void* user_data)
 #endif
     char* fp;
     int ret;
+    int precision = 15;
 
-    /* JSON has no representation for infinity or NaN. */
+    /* JSON has no representation for infinity or NaN, and null would reload as another type. */
     if(dbl != dbl  ||  dbl > DBL_MAX  ||  dbl < -DBL_MAX)
-        return write_func((const unsigned char *)"null", 4, user_data);
+        return JSON_ERR_NONFINITE;
 
     while(1) {
-        n = snprintf(buffer, capacity, fmt, dbl);
+        n = snprintf(buffer, capacity, "%.*g", precision, dbl);
+        /* the shortest of 15, 16 and 17 digits that reads back exactly. */
+        if(n >= 0  &&  (size_t)n < capacity  &&  precision < 17  &&  strtod(buffer, NULL) != dbl) {
+            ++precision;
+            continue;
+        }
         if(n >= 0  &&  (size_t)n < capacity)
             break;
 
@@ -1532,7 +1537,9 @@ WOLFSENTRY_API const char* json_error_str(int err_code)
         "Unclosed string", /* JSON_ERR_UNCLOSEDSTRING (-20) */
         "Unescaped control character", /* JSON_ERR_UNESCAPEDCONTROL (-21) */
         "Invalid escape sequence", /* JSON_ERR_INVALIDESCAPE (-22) */
-        "Invalid UTF-8" /* JSON_ERR_INVALIDUTF8 (-23) */
+        "Invalid UTF-8", /* JSON_ERR_INVALIDUTF8 (-23) */
+        "Parser not initialized", /* JSON_ERR_NOT_INITED (-24) */
+        "Non-finite number" /* JSON_ERR_NONFINITE (-25) */
     };
     const int array_size = sizeof errs / sizeof errs[0];
     if(-array_size < err_code && err_code <= 0)

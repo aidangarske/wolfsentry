@@ -28,6 +28,7 @@
 
 #include <float.h>
 #include <limits.h>
+#include <stdlib.h>
 
 #define WOLFSENTRY_SOURCE_ID WOLFSENTRY_SOURCE_ID_KV_C
 
@@ -576,15 +577,21 @@ WOLFSENTRY_API wolfsentry_errcode_t wolfsentry_kv_render_value(
         char rendered[32];
         int rendered_len;
         int integral_form;
+        int precision;
         /* JSON has no encoding for NaN or infinities that reloads as a float.
          * (DBL_MAX comparisons rather than C99 isfinite(), for C89.)
          */
         if ((! (v_float <= DBL_MAX)) || (! (v_float >= -DBL_MAX)))
             WOLFSENTRY_ERROR_RETURN(INVALID_ARG);
-        /* render locally first, so the reported length never depends on out_space. */
-        rendered_len = snprintf(rendered, sizeof rendered, "%.17g", v_float);
-        if ((rendered_len < 0) || ((size_t)rendered_len >= sizeof rendered))
-            WOLFSENTRY_ERROR_RETURN(INTERNAL_CHECK_FATAL);
+        /* render locally first, so the reported length never depends on out_space,
+         * using the shortest of 15, 16 and 17 digits that reads back exactly. */
+        for (precision = 15; ; ++precision) {
+            rendered_len = snprintf(rendered, sizeof rendered, "%.*g", precision, v_float);
+            if ((rendered_len < 0) || ((size_t)rendered_len >= sizeof rendered))
+                WOLFSENTRY_ERROR_RETURN(INTERNAL_CHECK_FATAL);
+            if ((precision >= 17) || (strtod(rendered, NULL) == v_float))
+                break;
+        }
         /* keep a decimal point, so an integral value reloads as a float, not an int. */
         integral_form = (memchr(rendered, '.', (size_t)rendered_len) == NULL) &&
             (memchr(rendered, 'e', (size_t)rendered_len) == NULL) &&
@@ -1061,6 +1068,9 @@ WOLFSENTRY_API wolfsentry_errcode_t wolfsentry_user_value_store_double(
 {
     wolfsentry_errcode_t ret;
     struct wolfsentry_kv_pair_internal *kv;
+    /* NaN and infinities cannot be rendered back out as floats. */
+    if ((! (value <= DBL_MAX)) || (! (value >= -DBL_MAX)))
+        WOLFSENTRY_ERROR_RETURN(INVALID_ARG);
     if ((ret = wolfsentry_kv_new(WOLFSENTRY_CONTEXT_ARGS_OUT, key, key_len, 0 /* data_len */, &kv)) < 0)
         WOLFSENTRY_ERROR_RERETURN(ret);
     kv->kv.v_type = WOLFSENTRY_KV_FLOAT;

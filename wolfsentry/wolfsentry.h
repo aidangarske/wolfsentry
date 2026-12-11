@@ -3204,7 +3204,7 @@ WOLFSENTRY_API wolfsentry_errcode_t wolfsentry_user_value_store_double(
     int key_len,
     double value,
     int overwrite_p);
-    /*!< \brief Inserts or overwrites a `WOLFSENTRY_KV_FLOAT` value with the designated `key`. */
+    /*!< \brief Inserts or overwrites a `WOLFSENTRY_KV_FLOAT` value with the designated `key`.  Returns `INVALID_ARG` for NaN or an infinity, which JSON cannot carry. */
 
 WOLFSENTRY_API wolfsentry_errcode_t wolfsentry_user_value_get_float(
     WOLFSENTRY_CONTEXT_ARGS_IN,

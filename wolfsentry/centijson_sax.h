@@ -107,6 +107,7 @@ typedef enum JSON_TYPE {
 #define JSON_ERR_INVALIDESCAPE          (-22)   /* Invalid/unknown escape sequence (in a string) */
 #define JSON_ERR_INVALIDUTF8            (-23)   /* Invalid UTF-8 (in a string) */
 #define JSON_ERR_NOT_INITED             (-24)   /* Attempt to access an uninited JSON_PARSER or JSON_DOM_PARSER. */
+#define JSON_ERR_NONFINITE              (-25)   /* NaN or infinity passed to json_dump_double(); JSON cannot represent it. */
 
 
 /* Bits for JSON_CONFIG::flags.
@@ -341,7 +342,8 @@ typedef int (*JSON_DUMP_CALLBACK)(const unsigned char* /*str*/, size_t /*size*/,
  * the operation.
  *
  * All these return zero on success, JSON_ERR_OUTOFMEMORY, or an error code
- * propagated from the writer callback.
+ * propagated from the writer callback.  json_dump_double() also returns
+ * JSON_ERR_NONFINITE for NaN or an infinity, and writes nothing.
  *
  * (Given that all the other JSON stuff is trivial to output, the application
  * is supposed to implement that manually.)
