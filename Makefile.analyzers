@@ -645,6 +645,21 @@ freertos-arm32-c89-build-test:
 	@$(MAKE) $(EXTRA_MAKE_FLAGS) $(QUIET_FLAG) -f $(THIS_MAKEFILE) VERY_QUIET=1 BUILD_TOP="$(BUILD_PARENT)/wolfsentry-freertos-arm32-c89-test-builds" HOST=arm-none-eabi RUNTIME=FreeRTOS-lwIP FREERTOS_TOP=$(FREERTOS_TOP_FOR_TEST) LWIP_TOP=$(LWIP_TOP_FOR_TEST) EXTRA_CFLAGS+='-mthumb -mcpu=cortex-m7 -DWOLFSENTRY_DEBUG_LWIP' clean
 	@echo "passed: freertos-arm32-c89-build test."
 
+ifdef THREADX_SRC_TOP
+    THREADX_SRC_TOP_FOR_TEST := $(THREADX_SRC_TOP)
+else
+    THREADX_SRC_TOP_FOR_TEST := $(SRC_TOP)/../third/threadx
+endif
+
+# compile-only: the ThreadX shims build on the host against ThreadX's Linux port headers.
+.PHONY: threadx-build-test
+threadx-build-test:
+	@[ -f $(THREADX_SRC_TOP_FOR_TEST)/common/inc/tx_api.h ] || ( echo '$@: $(THREADX_SRC_TOP_FOR_TEST)/common/inc/tx_api.h not found.' >&2; exit 1)
+	@$(MAKE) $(EXTRA_MAKE_FLAGS) $(QUIET_FLAG) -f $(THIS_MAKEFILE) VERY_QUIET=1 BUILD_TOP="$(BUILD_PARENT)/wolfsentry-threadx-test-builds" clean
+	@$(MAKE) $(EXTRA_MAKE_FLAGS) $(QUIET_FLAG) -f $(THIS_MAKEFILE) VERY_QUIET=1 BUILD_TOP="$(BUILD_PARENT)/wolfsentry-threadx-test-builds" RUNTIME=ThreadX-NetXDuo THREADX_TOP=$(THREADX_SRC_TOP_FOR_TEST)/common/inc NETXDUO= EXTRA_CFLAGS+='-I$(THREADX_SRC_TOP_FOR_TEST)/ports/linux/gnu/inc -DTX_TICK_TIME_MS=1000' "$(BUILD_PARENT)/wolfsentry-threadx-test-builds/libwolfsentry.a"
+	@$(MAKE) $(EXTRA_MAKE_FLAGS) $(QUIET_FLAG) -f $(THIS_MAKEFILE) VERY_QUIET=1 BUILD_TOP="$(BUILD_PARENT)/wolfsentry-threadx-test-builds" clean
+	@echo "passed: threadx-build test."
+
 LWIP_SRC_LIST_BASE := \
   $(LWIP_TOP)/src/core/def.c \
   $(LWIP_TOP)/src/core/init.c \

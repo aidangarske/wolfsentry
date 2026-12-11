@@ -28,6 +28,8 @@ Insert and delete actions suppressed by `WOLFSENTRY_EVENTCONFIG_FLAG_INHIBIT_ACT
 
 The FreeRTOS arm32 image and section size limits in `Makefile.analyzers` are now `?=` variables, sized from measured builds, so CI can set limits for its toolchain.
 
+A new `threadx-build-test` target, run in CI, builds the library against the ThreadX headers so the ThreadX semaphore shims are compiled.
+
 <br>
 
 # wolfSentry Release 1.6.3 (January 22, 2025)

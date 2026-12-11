@@ -76,3 +76,23 @@ jobs:
       run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
     - name: Test configuration
       run: make -j2 ${{ matrix.target }}
+
+  threadx:
+    name: ThreadX compile
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/wolfssl/wolfcose-ci@sha256:c073c7afb4cd3f296b8c1a305db2f718530b7a8aca899482629aee3a5cf8bfbc
+
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        path: wolfsentry
+    - uses: actions/checkout@v4
+      with:
+        repository: eclipse-threadx/threadx
+        ref: b2868c3d2849aab95d04cedcf8885d3f81798c86
+        path: third/threadx
+    - name: Trust workspace
+      run: git config --global --add safe.directory "$GITHUB_WORKSPACE/wolfsentry"
+    - name: Build against ThreadX
+      run: make -C wolfsentry -j2 threadx-build-test
