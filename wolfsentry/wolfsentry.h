@@ -2294,6 +2294,11 @@ WOLFSENTRY_API wolfsentry_errcode_t wolfsentry_route_event_dispatch_by_route_wit
     );
     /*!< \brief Variant of wolfsentry_route_event_dispatch() that preselects the matched route with the supplied route pointer, and doesn't clear \p action_results on entry, mainly for use by application code that tracks route/session relationships. */
 
+WOLFSENTRY_API int wolfsentry_packet_filter_denies(
+    wolfsentry_errcode_t dispatch_ret,
+    wolfsentry_action_res_t action_results);
+    /*!< \brief Returns 1 if a packet filter should deny the traffic a dispatch evaluated, else 0, from the dispatch's return code and \p action_results.  `WOLFSENTRY_ACTION_RES_REJECT` or `WOLFSENTRY_ACTION_RES_PORT_RESET` always denies, even under `WOLFSENTRY_PACKET_FILTER_FAIL_OPEN`.  A failed dispatch can still carry the default policy, as on a lock timeout, so the failure alone denies only without `WOLFSENTRY_ACTION_RES_ACCEPT`, and not at all when the library is built with `WOLFSENTRY_PACKET_FILTER_FAIL_OPEN`.  The lwIP and wolfIP glue use this verdict. */
+
 WOLFSENTRY_API wolfsentry_errcode_t wolfsentry_route_table_max_purgeable_routes_get(
     WOLFSENTRY_CONTEXT_ARGS_IN,
     struct wolfsentry_route_table *table,

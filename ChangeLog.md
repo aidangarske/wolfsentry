@@ -14,7 +14,7 @@ A failed JSON load that flushed the running configuration now clears the default
 
 `wolfsentry_kv_render_value()` renders floats with `%.17g` so they reload exactly, appends `.0` to integral values so they reload as floats rather than integers, and fails with `INVALID_ARG` for NaN and infinities, which have no JSON encoding that reloads as a float.
 
-The lwIP and wolfIP packet filter glue now deny packets when no wolfSentry context is attached.  Build with `WOLFSENTRY_PACKET_FILTER_FAIL_OPEN` to pass them instead.  The wolfIP install functions now fail with `INVALID_ARG` for mask bits the glue cannot map, rather than passing (previously) or denying every such event at runtime.  An unmapped event that still arrives, from wolfIP version skew, gets the same build-selected verdict and is logged once per value.
+The lwIP and wolfIP packet filter glue now deny packets when no wolfSentry context is attached, and when a dispatch fails without an `ACCEPT` verdict.  A dispatch that fails on a lock timeout still carries the default policy, so with an `ACCEPT` default policy those packets pass as before.  Build with `WOLFSENTRY_PACKET_FILTER_FAIL_OPEN` to pass those packets instead; an explicit `REJECT` or `PORT_RESET` result still denies.  The wolfIP install functions now fail with `INVALID_ARG` for mask bits the glue cannot map, rather than passing (previously) or denying every such event at runtime.  An unmapped event that still arrives, from wolfIP version skew, gets the same build-selected verdict and is logged once per value.  Other integrations can apply the same verdict with the new `wolfsentry_packet_filter_denies()`.
 
 ## Bug Fixes
 

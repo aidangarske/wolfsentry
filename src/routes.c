@@ -2092,7 +2092,7 @@ WOLFSENTRY_API wolfsentry_errcode_t wolfsentry_route_table_default_policy_set(
     table->default_policy = default_policy;
     table->default_policy_configured = 1;
     if (table == wolfsentry->routes)
-        wolfsentry->default_policy = default_policy;
+        WOLFSENTRY_ATOMIC_STORE(wolfsentry->default_policy, default_policy);
     WOLFSENTRY_ERROR_UNLOCK_AND_RETURN(OK);
 }
 
@@ -2865,7 +2865,8 @@ static wolfsentry_errcode_t wolfsentry_route_event_dispatch_1(
         ret = WOLFSENTRY_SHARED_EX(wolfsentry);
     if (WOLFSENTRY_IS_FAILURE(ret)) {
         /* on lock timeout or other failure, return the default policy. */
-        *action_results |= wolfsentry->default_policy | WOLFSENTRY_ACTION_RES_FALLTHROUGH;
+        /* read without the lock, so atomically. */
+        *action_results |= WOLFSENTRY_ATOMIC_LOAD(wolfsentry->default_policy) | WOLFSENTRY_ACTION_RES_FALLTHROUGH;
         WOLFSENTRY_ERROR_RERETURN(ret);
     }
 #endif
@@ -2993,6 +2994,20 @@ static wolfsentry_errcode_t wolfsentry_route_event_dispatch_1(
         *action_results |= WOLFSENTRY_ACTION_RES_ERROR;
 
     WOLFSENTRY_ERROR_UNLOCK_AND_RERETURN(ret);
+}
+
+WOLFSENTRY_API int wolfsentry_packet_filter_denies(
+    wolfsentry_errcode_t dispatch_ret,
+    wolfsentry_action_res_t action_results)
+{
+    int denies = (WOLFSENTRY_MASKIN_BITS(action_results, WOLFSENTRY_ACTION_RES_REJECT | WOLFSENTRY_ACTION_RES_PORT_RESET) != 0);
+#ifdef WOLFSENTRY_PACKET_FILTER_FAIL_OPEN
+    (void)dispatch_ret;
+#else
+    if (WOLFSENTRY_IS_FAILURE(dispatch_ret) && (! WOLFSENTRY_MASKIN_BITS(action_results, WOLFSENTRY_ACTION_RES_ACCEPT)))
+        denies = 1;
+#endif
+    return denies;
 }
 
 WOLFSENTRY_API wolfsentry_errcode_t wolfsentry_route_event_dispatch_with_table(

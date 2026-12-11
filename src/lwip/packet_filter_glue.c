@@ -37,10 +37,15 @@
 #if LWIP_PACKET_FILTER_API
 
 #ifdef WOLFSENTRY_PACKET_FILTER_FAIL_OPEN
-#define WOLFSENTRY_LWIP_NO_CONTEXT_VERDICT ERR_OK
+#define WOLFSENTRY_LWIP_FAIL_VERDICT ERR_OK
 #else
-#define WOLFSENTRY_LWIP_NO_CONTEXT_VERDICT ERR_ABRT
+#define WOLFSENTRY_LWIP_FAIL_VERDICT ERR_ABRT
 #endif
+
+static err_t wolfsentry_lwip_verdict(wolfsentry_errcode_t ws_ret, wolfsentry_action_res_t action_results)
+{
+    return wolfsentry_packet_filter_denies(ws_ret, action_results) ? ERR_ABRT : ERR_OK;
+}
 
 #ifdef WOLFSENTRY_DEBUG_LWIP
     #define V4_FMT "%d.%d.%d.%d"
@@ -111,7 +116,7 @@ static err_t ethernet_filter_with_wolfsentry(
 #endif
 
     if (wolfsentry == NULL)
-        WOLFSENTRY_RETURN_VALUE(WOLFSENTRY_LWIP_NO_CONTEXT_VERDICT);
+        WOLFSENTRY_RETURN_VALUE(WOLFSENTRY_LWIP_FAIL_VERDICT);
 
     switch(event->reason) {
     case FILT_RECEIVING:
@@ -192,13 +197,7 @@ static err_t ethernet_filter_with_wolfsentry(
 
     WOLFSENTRY_WARN_ON_FAILURE(ws_ret);
 
-    /* fail closed: a failed dispatch leaves no trustworthy verdict. */
-    if (WOLFSENTRY_IS_FAILURE(ws_ret))
-        ret = ERR_ABRT;
-    else if (WOLFSENTRY_MASKIN_BITS(action_results, WOLFSENTRY_ACTION_RES_REJECT))
-        ret = ERR_ABRT;
-    else
-        ret = ERR_OK;
+    ret = wolfsentry_lwip_verdict(ws_ret, action_results);
 
     if (WOLFSENTRY_THREAD_TAILER(WOLFSENTRY_THREAD_FLAG_NONE) < 0)
         WOLFSENTRY_RETURN_VALUE(ERR_MEM);
@@ -251,7 +250,7 @@ static err_t ip4_filter_with_wolfsentry(
 #endif
 
     if (wolfsentry == NULL)
-        WOLFSENTRY_RETURN_VALUE(WOLFSENTRY_LWIP_NO_CONTEXT_VERDICT);
+        WOLFSENTRY_RETURN_VALUE(WOLFSENTRY_LWIP_FAIL_VERDICT);
 
     switch(event->reason) {
     case FILT_RECEIVING:
@@ -335,13 +334,7 @@ static err_t ip4_filter_with_wolfsentry(
 
     WOLFSENTRY_WARN_ON_FAILURE(ws_ret);
 
-    /* fail closed: a failed dispatch leaves no trustworthy verdict. */
-    if (WOLFSENTRY_IS_FAILURE(ws_ret))
-        ret = ERR_ABRT;
-    else if (WOLFSENTRY_MASKIN_BITS(action_results, WOLFSENTRY_ACTION_RES_REJECT))
-        ret = ERR_ABRT;
-    else
-        ret = ERR_OK;
+    ret = wolfsentry_lwip_verdict(ws_ret, action_results);
 
     if (WOLFSENTRY_THREAD_TAILER(WOLFSENTRY_THREAD_FLAG_NONE) < 0)
         WOLFSENTRY_RETURN_VALUE(ERR_MEM);
@@ -389,7 +382,7 @@ static err_t ip6_filter_with_wolfsentry(
 #endif
 
     if (wolfsentry == NULL)
-        WOLFSENTRY_RETURN_VALUE(WOLFSENTRY_LWIP_NO_CONTEXT_VERDICT);
+        WOLFSENTRY_RETURN_VALUE(WOLFSENTRY_LWIP_FAIL_VERDICT);
 
     switch(event->reason) {
     case FILT_RECEIVING:
@@ -473,13 +466,7 @@ static err_t ip6_filter_with_wolfsentry(
 
     WOLFSENTRY_WARN_ON_FAILURE(ws_ret);
 
-    /* fail closed: a failed dispatch leaves no trustworthy verdict. */
-    if (WOLFSENTRY_IS_FAILURE(ws_ret))
-        ret = ERR_ABRT;
-    else if (WOLFSENTRY_MASKIN_BITS(action_results, WOLFSENTRY_ACTION_RES_REJECT))
-        ret = ERR_ABRT;
-    else
-        ret = ERR_OK;
+    ret = wolfsentry_lwip_verdict(ws_ret, action_results);
 
     if (WOLFSENTRY_THREAD_TAILER(WOLFSENTRY_THREAD_FLAG_NONE) < 0)
         WOLFSENTRY_RETURN_VALUE(ERR_MEM);
@@ -530,7 +517,7 @@ static err_t tcp_filter_with_wolfsentry(
 #endif
 
     if (wolfsentry == NULL)
-        WOLFSENTRY_RETURN_VALUE(WOLFSENTRY_LWIP_NO_CONTEXT_VERDICT);
+        WOLFSENTRY_RETURN_VALUE(WOLFSENTRY_LWIP_FAIL_VERDICT);
 
     switch(event->reason) {
     case FILT_ACCEPTING:
@@ -678,15 +665,10 @@ static err_t tcp_filter_with_wolfsentry(
 
     WOLFSENTRY_WARN_ON_FAILURE(ws_ret);
 
-    /* fail closed: a failed dispatch leaves no trustworthy verdict. */
-    if (WOLFSENTRY_IS_FAILURE(ws_ret))
-        ret = ERR_ABRT;
-    else if (WOLFSENTRY_MASKIN_BITS(action_results, WOLFSENTRY_ACTION_RES_PORT_RESET))
+    if (WOLFSENTRY_MASKIN_BITS(action_results, WOLFSENTRY_ACTION_RES_PORT_RESET))
         ret = ERR_RST;
-    else if (WOLFSENTRY_MASKIN_BITS(action_results, WOLFSENTRY_ACTION_RES_REJECT))
-        ret = ERR_ABRT;
     else
-        ret = ERR_OK;
+        ret = wolfsentry_lwip_verdict(ws_ret, action_results);
 
     if (WOLFSENTRY_THREAD_TAILER(WOLFSENTRY_THREAD_FLAG_NONE) < 0)
         WOLFSENTRY_RETURN_VALUE(ERR_MEM);
@@ -746,7 +728,7 @@ static err_t udp_filter_with_wolfsentry(
 #endif
 
     if (wolfsentry == NULL)
-        WOLFSENTRY_RETURN_VALUE(WOLFSENTRY_LWIP_NO_CONTEXT_VERDICT);
+        WOLFSENTRY_RETURN_VALUE(WOLFSENTRY_LWIP_FAIL_VERDICT);
 
     switch(event->reason) {
     case FILT_BINDING:
@@ -870,15 +852,10 @@ static err_t udp_filter_with_wolfsentry(
 
     WOLFSENTRY_WARN_ON_FAILURE(ws_ret);
 
-    /* fail closed: a failed dispatch leaves no trustworthy verdict. */
-    if (WOLFSENTRY_IS_FAILURE(ws_ret))
-        ret = ERR_ABRT;
-    else if (WOLFSENTRY_MASKIN_BITS(action_results, WOLFSENTRY_ACTION_RES_PORT_RESET))
+    if (WOLFSENTRY_MASKIN_BITS(action_results, WOLFSENTRY_ACTION_RES_PORT_RESET))
         ret = ERR_RST;
-    else if (WOLFSENTRY_MASKIN_BITS(action_results, WOLFSENTRY_ACTION_RES_REJECT))
-        ret = ERR_ABRT;
     else
-        ret = ERR_OK;
+        ret = wolfsentry_lwip_verdict(ws_ret, action_results);
 
     if (WOLFSENTRY_THREAD_TAILER(WOLFSENTRY_THREAD_FLAG_NONE) < 0)
         WOLFSENTRY_RETURN_VALUE(ERR_MEM);
@@ -936,7 +913,7 @@ static err_t icmp4_filter_with_wolfsentry(
 #endif
 
     if (wolfsentry == NULL)
-        WOLFSENTRY_RETURN_VALUE(WOLFSENTRY_LWIP_NO_CONTEXT_VERDICT);
+        WOLFSENTRY_RETURN_VALUE(WOLFSENTRY_LWIP_FAIL_VERDICT);
 
     switch(event->reason) {
     case FILT_RECEIVING:
@@ -1021,13 +998,7 @@ static err_t icmp4_filter_with_wolfsentry(
 
     WOLFSENTRY_WARN_ON_FAILURE(ws_ret);
 
-    /* fail closed: a failed dispatch leaves no trustworthy verdict. */
-    if (WOLFSENTRY_IS_FAILURE(ws_ret))
-        ret = ERR_ABRT;
-    else if (WOLFSENTRY_MASKIN_BITS(action_results, WOLFSENTRY_ACTION_RES_REJECT))
-        ret = ERR_ABRT;
-    else
-        ret = ERR_OK;
+    ret = wolfsentry_lwip_verdict(ws_ret, action_results);
 
     if (WOLFSENTRY_THREAD_TAILER(WOLFSENTRY_THREAD_FLAG_NONE) < 0)
         WOLFSENTRY_RETURN_VALUE(ERR_MEM);
@@ -1075,7 +1046,7 @@ static err_t icmp6_filter_with_wolfsentry(
 #endif
 
     if (wolfsentry == NULL)
-        WOLFSENTRY_RETURN_VALUE(WOLFSENTRY_LWIP_NO_CONTEXT_VERDICT);
+        WOLFSENTRY_RETURN_VALUE(WOLFSENTRY_LWIP_FAIL_VERDICT);
 
     switch(event->reason) {
     case FILT_RECEIVING:
@@ -1160,13 +1131,7 @@ static err_t icmp6_filter_with_wolfsentry(
 
     WOLFSENTRY_WARN_ON_FAILURE(ws_ret);
 
-    /* fail closed: a failed dispatch leaves no trustworthy verdict. */
-    if (WOLFSENTRY_IS_FAILURE(ws_ret))
-        ret = ERR_ABRT;
-    else if (WOLFSENTRY_MASKIN_BITS(action_results, WOLFSENTRY_ACTION_RES_REJECT))
-        ret = ERR_ABRT;
-    else
-        ret = ERR_OK;
+    ret = wolfsentry_lwip_verdict(ws_ret, action_results);
 
     if (WOLFSENTRY_THREAD_TAILER(WOLFSENTRY_THREAD_FLAG_NONE) < 0)
         WOLFSENTRY_RETURN_VALUE(ERR_MEM);

@@ -6494,6 +6494,32 @@ static void quiet_stderr_end(int saved_fd) {
 #define quiet_stderr_end(saved_fd) (void)(saved_fd)
 #endif
 
+/* the glue verdict: REJECT always denies, and a failed dispatch is denied
+ * only without ACCEPT, and only when the build fails closed. */
+static int test_packet_filter_verdict(void) {
+    const wolfsentry_errcode_t ok = WOLFSENTRY_ERROR_ENCODE(OK);
+    const wolfsentry_errcode_t failed = WOLFSENTRY_ERROR_ENCODE(TIMED_OUT);
+#ifdef WOLFSENTRY_PACKET_FILTER_FAIL_OPEN
+    const int failure_denies = 0;
+#else
+    const int failure_denies = 1;
+#endif
+
+    WOLFSENTRY_EXIT_ON_FALSE(wolfsentry_packet_filter_denies(ok, WOLFSENTRY_ACTION_RES_ACCEPT) == 0);
+    WOLFSENTRY_EXIT_ON_FALSE(wolfsentry_packet_filter_denies(ok, WOLFSENTRY_ACTION_RES_NONE) == 0);
+    WOLFSENTRY_EXIT_ON_FALSE(wolfsentry_packet_filter_denies(ok, WOLFSENTRY_ACTION_RES_REJECT) == 1);
+    WOLFSENTRY_EXIT_ON_FALSE(wolfsentry_packet_filter_denies(failed, WOLFSENTRY_ACTION_RES_ACCEPT | WOLFSENTRY_ACTION_RES_FALLTHROUGH) == 0);
+    WOLFSENTRY_EXIT_ON_FALSE(wolfsentry_packet_filter_denies(failed, WOLFSENTRY_ACTION_RES_NONE) == failure_denies);
+    WOLFSENTRY_EXIT_ON_FALSE(wolfsentry_packet_filter_denies(failed, WOLFSENTRY_ACTION_RES_ERROR) == failure_denies);
+    WOLFSENTRY_EXIT_ON_FALSE(wolfsentry_packet_filter_denies(failed, WOLFSENTRY_ACTION_RES_REJECT | WOLFSENTRY_ACTION_RES_ERROR) == 1);
+    WOLFSENTRY_EXIT_ON_FALSE(wolfsentry_packet_filter_denies(failed, WOLFSENTRY_ACTION_RES_ACCEPT | WOLFSENTRY_ACTION_RES_REJECT) == 1);
+    WOLFSENTRY_EXIT_ON_FALSE(wolfsentry_packet_filter_denies(ok, WOLFSENTRY_ACTION_RES_PORT_RESET) == 1);
+    WOLFSENTRY_EXIT_ON_FALSE(wolfsentry_packet_filter_denies(ok, WOLFSENTRY_ACTION_RES_ACCEPT | WOLFSENTRY_ACTION_RES_PORT_RESET) == 1);
+    WOLFSENTRY_EXIT_ON_FALSE(wolfsentry_packet_filter_denies(failed, WOLFSENTRY_ACTION_RES_ACCEPT | WOLFSENTRY_ACTION_RES_PORT_RESET) == 1);
+
+    WOLFSENTRY_RETURN_OK;
+}
+
 static int test_dispatch_handler_error(void) {
     struct wolfsentry_context *wolfsentry;
     wolfsentry_ent_id_t id;
@@ -15619,6 +15645,11 @@ int main(int argc, char* argv[]) {
     ret = test_dispatch_handler_deletes_own_event();
     if (! WOLFSENTRY_ERROR_CODE_IS(ret, OK)) {
         (void)fprintf(stderr, "test_dispatch_handler_deletes_own_event failed, " WOLFSENTRY_ERROR_FMT "\n", WOLFSENTRY_ERROR_FMT_ARGS(ret));
+        err = 1;
+    }
+    ret = test_packet_filter_verdict();
+    if (! WOLFSENTRY_ERROR_CODE_IS(ret, OK)) {
+        (void)fprintf(stderr, "test_packet_filter_verdict failed, " WOLFSENTRY_ERROR_FMT "\n", WOLFSENTRY_ERROR_FMT_ARGS(ret));
         err = 1;
     }
     ret = test_dispatch_handler_error();

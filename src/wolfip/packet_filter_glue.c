@@ -235,15 +235,6 @@ static void wolfip_set_link_sockaddrs(
     local->interface = wolfip_if_idx_to_byte(event->if_idx);
 }
 
-static int wolfip_action_rejects(wolfsentry_action_res_t action_results)
-{
-    if (WOLFSENTRY_MASKIN_BITS(action_results, WOLFSENTRY_ACTION_RES_REJECT))
-        return 1;
-    if (WOLFSENTRY_MASKIN_BITS(action_results, WOLFSENTRY_ACTION_RES_PORT_RESET))
-        return 1;
-    return 0;
-}
-
 static int wolfip_dispatch_event(
     struct wolfsentry_context *wolfsentry,
     wolfsentry_route_flags_t route_flags,
@@ -278,11 +269,7 @@ static int wolfip_dispatch_event(
     if (WOLFSENTRY_THREAD_TAILER(WOLFSENTRY_THREAD_FLAG_NONE) < 0)
         return -WOLFIP_EACCES;
 
-    /* fail closed: a failed dispatch leaves no trustworthy verdict. */
-    if (WOLFSENTRY_IS_FAILURE(ws_ret))
-        return -WOLFIP_EACCES;
-
-    if (wolfip_action_rejects(*action_results))
+    if (wolfsentry_packet_filter_denies(ws_ret, *action_results))
         return -WOLFIP_EACCES;
 
     return 0;
