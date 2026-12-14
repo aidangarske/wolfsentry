@@ -1016,6 +1016,8 @@ struct rwlock_args {
     volatile int *measured_sequence;
     volatile int *measured_sequence_i;
     int thread_id;
+    int writer_gone;
+    struct rwlock_args *queue_behind;
     struct wolfsentry_rwlock *lock;
     wolfsentry_time_t max_wait;
     pthread_mutex_t thread_phase_lock; /* need to wrap a mutex around thread_phase to blind the thread sanitizer to the spin locks on it. */
@@ -1026,8 +1028,32 @@ struct rwlock_args {
 
 static void *rd_routine(struct rwlock_args *args) {
     int i;
+    int writer_phase;
+    wolfsentry_errcode_t ret;
     WOLFSENTRY_THREAD_HEADER(WOLFSENTRY_THREAD_FLAG_NONE);
     WOLFSENTRY_EXIT_ON_FAILURE(WOLFSENTRY_THREAD_GET_ERROR);
+    /* with only shared holders, a zero-wait shared lock is refused once a writer queues.
+     * a writer that returns from its timed lock first is reported, and nothing is locked.
+     */
+    while (args->queue_behind != NULL) {
+        WOLFSENTRY_EXIT_ON_FAILURE_PTHREAD(pthread_mutex_lock(&args->queue_behind->thread_phase_lock));
+        writer_phase = args->queue_behind->thread_phase;
+        WOLFSENTRY_EXIT_ON_FAILURE_PTHREAD(pthread_mutex_unlock(&args->queue_behind->thread_phase_lock));
+        if (writer_phase >= 2) {
+            WOLFSENTRY_EXIT_ON_FAILURE_PTHREAD(pthread_mutex_lock(&args->thread_phase_lock));
+            args->writer_gone = 1;
+            ++args->thread_phase;
+            WOLFSENTRY_EXIT_ON_FAILURE_PTHREAD(pthread_mutex_unlock(&args->thread_phase_lock));
+            WOLFSENTRY_EXIT_ON_FAILURE(WOLFSENTRY_THREAD_TAILER(WOLFSENTRY_THREAD_FLAG_NONE));
+            return 0;
+        }
+        ret = wolfsentry_lock_shared_timed(args->lock, thread, 0, WOLFSENTRY_LOCK_FLAG_NONE);
+        if (WOLFSENTRY_ERROR_CODE_IS(ret, BUSY))
+            break;
+        WOLFSENTRY_EXIT_ON_FAILURE(ret);
+        WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_lock_unlock(args->lock, thread, WOLFSENTRY_LOCK_FLAG_NONE));
+        usleep(1000);
+    }
     INCREMENT_PHASE(args);
     if (args->max_wait >= 0)
         WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_lock_shared_timed(args->lock, thread, args->max_wait, WOLFSENTRY_LOCK_FLAG_NONE));
@@ -1675,10 +1701,12 @@ static int test_rw_locks_reader_wakeup(void) {
     pthread_t reader_thread, writer_thread;
     struct rwlock_args reader_args, writer_args;
     int reader_phase;
+    int writer_gone;
+    int attempt;
 
     WOLFSENTRY_THREAD_HEADER_CHECKED(WOLFSENTRY_THREAD_FLAG_NONE);
 
-    (void)alarm(2);
+    (void)alarm(5);
 
     WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_init_ex(wolfsentry_build_settings,
                                                   WOLFSENTRY_TEST_HPI,
@@ -1696,8 +1724,10 @@ static int test_rw_locks_reader_wakeup(void) {
     writer_args = reader_args;
     reader_args.thread_id = 1;
     reader_args.max_wait = -1;
+    reader_args.queue_behind = &writer_args;
     writer_args.thread_id = 2;
-    writer_args.max_wait = MAX_WAIT;
+    /* long enough that the reader queues behind the writer before it times out. */
+    writer_args.max_wait = MAX_WAIT * 5;
     WOLFSENTRY_EXIT_ON_FAILURE_PTHREAD(pthread_mutex_init(&reader_args.thread_phase_lock, NULL));
     WOLFSENTRY_EXIT_ON_FAILURE_PTHREAD(pthread_mutex_init(&writer_args.thread_phase_lock, NULL));
 
@@ -1705,25 +1735,33 @@ static int test_rw_locks_reader_wakeup(void) {
     WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_lock_shared(lock, thread, WOLFSENTRY_LOCK_FLAG_NONE));
     WOLFSENTRY_EXIT_ON_FAILURE(wolfsentry_lock_shared(lock, thread, WOLFSENTRY_LOCK_FLAG_NONE));
 
-    /* a timed writer queues, which forces the subsequent reader to queue behind it. */
-    WOLFSENTRY_EXIT_ON_FAILURE_PTHREAD(pthread_create(&writer_thread, 0 /* attr */, (void *(*)(void *))wr_timeout_routine, (void *)&writer_args));
-    WAIT_FOR_PHASE(writer_args, 1);
-    WOLFSENTRY_EXIT_ON_FAILURE_PTHREAD(pthread_kill(writer_thread, 0));
-    usleep(10000);
+    /* a timed writer queues, and the reader queues behind it once it sees the writer waiting.
+     * only a writer that timed out before the reader saw it waiting sends the setup round again.
+     */
+    for (attempt = 0; ; ++attempt) {
+        WOLFSENTRY_EXIT_ON_TRUE(attempt == 4);
+        reader_args.thread_phase = 0;
+        reader_args.writer_gone = 0;
+        writer_args.thread_phase = 0;
 
-    WOLFSENTRY_EXIT_ON_FAILURE_PTHREAD(pthread_create(&reader_thread, 0 /* attr */, (void *(*)(void *))rd_routine, (void *)&reader_args));
-    WAIT_FOR_PHASE(reader_args, 1);
-    WOLFSENTRY_EXIT_ON_FAILURE_PTHREAD(pthread_kill(reader_thread, 0));
-    usleep(10000);
+        WOLFSENTRY_EXIT_ON_FAILURE_PTHREAD(pthread_create(&writer_thread, 0 /* attr */, (void *(*)(void *))wr_timeout_routine, (void *)&writer_args));
+        WAIT_FOR_PHASE(writer_args, 1);
+        WOLFSENTRY_EXIT_ON_FAILURE_PTHREAD(pthread_create(&reader_thread, 0 /* attr */, (void *(*)(void *))rd_routine, (void *)&reader_args));
+        WAIT_FOR_PHASE(reader_args, 1);
 
-    /* the writer times out and dequeues itself, leaving the reader queued. */
-    WOLFSENTRY_EXIT_ON_FAILURE_PTHREAD(pthread_join(writer_thread, 0 /* retval */));
+        /* the writer times out and dequeues itself, leaving the reader queued. */
+        WOLFSENTRY_EXIT_ON_FAILURE_PTHREAD(pthread_join(writer_thread, 0 /* retval */));
 
-    /* the reader must still be parked, not already holding the lock, else the scenario was not reached. */
-    usleep(10000);
-    WOLFSENTRY_EXIT_ON_FAILURE_PTHREAD(pthread_mutex_lock(&reader_args.thread_phase_lock));
-    reader_phase = reader_args.thread_phase;
-    WOLFSENTRY_EXIT_ON_FAILURE_PTHREAD(pthread_mutex_unlock(&reader_args.thread_phase_lock));
+        usleep(10000);
+        WOLFSENTRY_EXIT_ON_FAILURE_PTHREAD(pthread_mutex_lock(&reader_args.thread_phase_lock));
+        reader_phase = reader_args.thread_phase;
+        writer_gone = reader_args.writer_gone;
+        WOLFSENTRY_EXIT_ON_FAILURE_PTHREAD(pthread_mutex_unlock(&reader_args.thread_phase_lock));
+        if (! writer_gone)
+            break;
+        WOLFSENTRY_EXIT_ON_FAILURE_PTHREAD(pthread_join(reader_thread, 0 /* retval */));
+    }
+    /* the reader must still be parked, not already holding the lock. */
     WOLFSENTRY_EXIT_ON_FALSE(reader_phase == 1);
     WOLFSENTRY_EXIT_ON_FALSE(WOLFSENTRY_ATOMIC_LOAD(measured_sequence_i) == 0);
 
